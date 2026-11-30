@@ -292,13 +292,19 @@ export async function connectServers(specs, { log = () => {}, relistMs = RELIST_
      * attempt did nothing is the server's own 404 text, and a wrong reading of
      * that text turns one edit into two.
      */
-    async call(server, tool, args) {
+    async call(server, tool, args, { githubToken } = {}) {
       const send = async () => {
         const target = tools.get(`${server}\0${tool}`);
         if (!target) return { missing: true };
+        // ⚠ PER CALL, NOT PER TRANSPORT. A token belongs to the person who asked
+        // and expires, so it cannot sit in the transport's static `requestInit`
+        // where every later call would reuse it. The SDK merges these into the
+        // one POST, and `x-dsh-github-user-token` is not a reserved name, so it
+        // travels unchanged.
+        const headers = githubToken ? { 'x-dsh-github-user-token': githubToken } : undefined;
         const result = await target.client.callTool(
           { name: target.rawName, arguments: validateArgs(args) },
-          { timeout: CALL_TIMEOUT_MS },
+          headers ? { timeout: CALL_TIMEOUT_MS, headers } : { timeout: CALL_TIMEOUT_MS },
         );
         return { result: validateResult(result) };
       };
@@ -502,7 +508,8 @@ export function serveBridge({ url, token, refreshToken = '', expiresAt = 0, tena
         return;
       }
       // `call`: the schema already required `id`, `server` and `tool`.
-      const result = await call(message.server, message.tool, message.args ?? {});
+      const result = await call(message.server, message.tool, message.args ?? {},
+        message.githubToken ? { githubToken: message.githubToken } : undefined);
       send({ v: WIRE_VERSION, type: 'reply', id: message.id, result });
     });
     live.addEventListener('close', () => {

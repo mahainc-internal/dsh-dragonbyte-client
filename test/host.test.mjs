@@ -26,6 +26,31 @@ function fakeWebSocket() {
   };
 }
 
+test('a call frame carrying a GitHub token hands it to the caller, and one without hands nothing', async () => {
+  const socket = fakeWebSocket();
+  const calls = [];
+  const session = serveBridge({
+    url: 'ws://bridge.test/dragonbyte/ws',
+    token: 'tok',
+    catalog: CATALOG,
+    call: async (...args) => { calls.push(args); return { content: [{ type: 'text', text: 'ok' }] }; },
+    connect: () => socket,
+  });
+  socket.open();
+  // ⚠ THE FOURTH ARGUMENT IS ABSENT, NOT AN EMPTY OBJECT, when no token
+  // travelled. A caller that got `{}` could not tell "no identity offered" from
+  // "identity offered and blank", and those have different right answers.
+  socket.emit('message', { data: JSON.stringify({ v: 1, type: 'call', id: 'call-0002', server: 'fs', tool: 'read_file', args: {} }) });
+  await new Promise((resolve) => setImmediate(resolve));
+  socket.emit('message', { data: JSON.stringify({ v: 1, type: 'call', id: 'call-0003', server: 'fs', tool: 'read_file', args: {},
+    githubToken: 'ghs_from_the_bridge' }) });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0][3], undefined);
+  assert.deepEqual(calls[1][3], { githubToken: 'ghs_from_the_bridge' });
+  session.close();
+});
+
 test('the host publishes its catalog as the first message and answers a call', async () => {
   const socket = fakeWebSocket();
   const calls = [];

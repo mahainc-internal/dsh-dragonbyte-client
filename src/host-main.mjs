@@ -198,7 +198,8 @@ export async function main(argv = process.argv.slice(2), env = process.env, io =
     console.log('The credential is saved in ~/.config/dsh-dragonbyte and renewed by itself.');
     return 0;
   }
-  const bridge = args.bridge || env.DSH_DRAGONBYTE_BRIDGE || 'wss://edge01.snapai.app/dragonbyte/ws';
+  const bridge = args.bridge || env.DSH_DRAGONBYTE_BRIDGE
+    || 'wss://edge01.snapai.app/dragonbyte/ws';
   if (!/^wss?:\/\//.test(bridge)) throw new Error('--bridge must be a ws:// or wss:// URL');
 
   // ⚠ CREATED ON FIRST USE, NOT HERE. An open readline holds the event loop, so

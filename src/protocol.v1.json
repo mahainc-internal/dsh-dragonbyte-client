@@ -40,6 +40,7 @@
     "server": { "type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$" },
     "tool": { "type": "string", "pattern": "^[A-Za-z0-9_.-]{1,64}$" },
     "args": { "type": "object" },
+    "githubToken": { "type": "string", "minLength": 1, "maxLength": 4096, "description": "The calling person's GitHub token, forwarded to an MCP server that asked for it. Present only when the tenant marked that server as wanting a caller identity." },
     "result": { "type": "object" },
     "error": { "type": "string", "maxLength": 512 },
     "requestId": { "type": "string", "pattern": "^dragonbyte-[0-9]{1,9}$", "description": "The sidecar's correlation token. Its shape is fixed by the shim so a bridge cannot answer an id the shim would never mint." },
@@ -56,7 +57,7 @@
       "config": { "required": [], "properties": ["v", "type"] }
     },
     "bridge-to-host": {
-      "call": { "required": ["id", "server", "tool"], "properties": ["v", "type", "id", "server", "tool", "args"] },
+      "call": { "required": ["id", "server", "tool"], "properties": ["v", "type", "id", "server", "tool", "args", "githubToken"] },
       "tenants": { "required": ["tenants"], "properties": ["v", "type", "email", "tenants"] },
       "error": { "required": ["error"], "properties": ["v", "type", "error"] },
       "refreshed": { "required": ["token", "expiresAt"], "properties": ["v", "type", "token", "expiresAt"] },

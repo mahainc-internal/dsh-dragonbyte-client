@@ -34,7 +34,8 @@ export { GATEWAY_BASE_URL as DEFAULT_AI_GATEWAY } from './provider.mjs';
 
 const badRequest = (message) => Object.assign(new Error(message), { status: 400 });
 
-const DEFAULT_BRIDGE = 'wss://edge01.snapai.app/dragonbyte/ws';
+const DEFAULT_BRIDGE = process.env.DSH_DRAGONBYTE_BRIDGE
+  || 'wss://edge01.snapai.app/dragonbyte/ws';
 // ⚠ RE-EXPORTED, NOT REIMPLEMENTED. The pairing flow moved into `pair.mjs` so
 // the headless host runs the same one; these two names are what callers and
 // tests already reach for on this module.

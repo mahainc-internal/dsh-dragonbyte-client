@@ -13,7 +13,8 @@
 // rotated token reaches the next call without touching this section.
 
 /** The gateway's `/v1` root this deployment answers on, when nobody chose another. */
-export const GATEWAY_BASE_URL = 'https://io.snapai.app:8443/v1';
+export const GATEWAY_BASE_URL = process.env.DSH_DRAGONBYTE_GATEWAY_URL
+  || 'https://io.snapai.app:8443/v1';
 
 /**
  * What a person typed in Settings -> the base URL this module appends to.

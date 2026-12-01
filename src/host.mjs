@@ -29,7 +29,17 @@ const RECONNECT_MAX_MS = 30_000;
 // refusing the token it is holding.
 const REFRESH_MARGIN_SECONDS = 300;
 
-function createTransport(spec) {
+/**
+ * Build a transport for one spec, resolving any `Bearer ${token:…}` placeholder
+ * against the token that is live *now*.
+ *
+ * ⚠ A DEVICE TOKEN IS NOT A CONFIG VALUE. It lives seven days and is rotated on
+ * the socket, so a copy baked into `spec.headers` at start is a credential that
+ * dies silently: the first call after expiry fails as a tool error and nothing
+ * points at the token. `getToken` is read when a transport is built, which is
+ * the only moment the header can be correct for every later reconnect.
+ */
+function createTransport(spec, getToken = () => '') {
   if (spec.transport === 'stdio') {
     return new StdioClientTransport({
       command: spec.command,
@@ -38,10 +48,17 @@ function createTransport(spec) {
       stderr: 'inherit',
     });
   }
+  const headers = {};
+  for (const [key, value] of Object.entries(spec.headers ?? {})) {
+    headers[key] = String(value).replaceAll(TOKEN_PLACEHOLDER, () => getToken());
+  }
   return new StreamableHTTPClientTransport(new URL(spec.url), {
-    requestInit: { headers: spec.headers ?? {} },
+    requestInit: { headers },
   });
 }
+
+/** The placeholder a spec uses where the live device token belongs. */
+export const TOKEN_PLACEHOLDER = '${dbt1}';
 
 /**
  * Whether a failed call failed because the *session* is gone rather than because
@@ -94,12 +111,26 @@ const REPLAYABLE = /^(?:read|list|get|show|inspect|search|browse|find|view|descr
  * the whole host: one broken server on the user's machine must not take the
  * others' tools away from their agent.
  */
-export async function connectServers(specs, { log = () => {}, relistMs = RELIST_INTERVAL_MS } = {}) {
+export async function connectServers(specs, { log = () => {}, relistMs = RELIST_INTERVAL_MS, getToken = () => '' } = {}) {
   const clients = new Map();
   const tools = new Map();
   const published = [];
+  // ⚠ A LOCAL SERVER IS CONNECTED AND REGISTERED, AND NEVER PUBLISHED. An edge01
+  // endpoint published to the tenant hands it a tool that dials back to itself —
+  // tenant -> bridge -> host -> edge01 — which is a loop, not a capability. The
+  // direction is a property of the entry, so it is decided once here.
+  const localServers = new Set(specs.filter((spec) => spec.local).map((spec) => spec.name));
+  // The local rows themselves, so `localServers()` can report a tool's schema and
+  // not just its name. `published` deliberately does not hold them.
+  const localRows = new Map();
   let current = { servers: [] };
-  let announce = () => {};
+  // ⚠ A SET, NOT A SINGLE CALLBACK. Two subscribers own different doors now —
+  // the bridge's `republish` and the `--serve` listener's `list_changed` — and
+  // assigning the second would silently take the first one's place, so a
+  // tenant's catalog would stop following a server's tool list.
+  const announce = new Set();
+  // Told whenever a local server's tool list changes; the plugin registers from it.
+  const localChanged = new Set();
 
   /** Make `listed` the server's whole tool set, here and in its published row. */
   function adopt(server, client, listed) {
@@ -111,8 +142,9 @@ export async function connectServers(specs, { log = () => {}, relistMs = RELIST_
       entries.push({ name: tool.name, description: tool.description || '', inputSchema: tool.inputSchema ?? { type: 'object' } });
       tools.set(`${server}\0${tool.name}`, { client, rawName: tool.name });
     }
-    const row = published.find((entry) => entry.name === server);
+    const row = published.find((entry) => entry.name === server) ?? localRows.get(server);
     if (row) row.tools = entries;
+    if (localServers.has(server)) for (const listener of localChanged) listener();
     return entries;
   }
 
@@ -131,7 +163,7 @@ export async function connectServers(specs, { log = () => {}, relistMs = RELIST_
       return;
     }
     current = validateCatalog({ servers });
-    announce(current);
+    for (const listener of announce) listener(current);
   }
 
   /**
@@ -169,7 +201,7 @@ export async function connectServers(specs, { log = () => {}, relistMs = RELIST_
   for (const spec of specs) {
     try {
       const client = openClient(spec);
-      await client.connect(createTransport(spec));
+      await client.connect(createTransport(spec, getToken));
       const listed = await client.listTools(undefined, { cacheMode: 'refresh' });
       if (!listed.tools?.length) {
         await client.close();
@@ -177,7 +209,13 @@ export async function connectServers(specs, { log = () => {}, relistMs = RELIST_
         continue;
       }
       clients.set(spec.name, client);
-      published.push({ name: spec.name, label: spec.label, tools: [] });
+      // ⚠ THE ROW IS PUSHED ONLY FOR A SERVER THE TENANT MAY SEE. A local entry
+      // still needs its tools in the dispatcher, so it is adopted either way.
+      const row = spec.local
+        ? (localRows.get(spec.name) ?? { name: spec.name, label: spec.label, tools: [] })
+        : { name: spec.name, label: spec.label, tools: [] };
+      if (spec.local) localRows.set(spec.name, row);
+      else published.push(row);
       const entries = adopt(spec.name, client, listed.tools);
       log(`dragonbyte-host: ${spec.name} exposes ${entries.length} tool(s)`);
     } catch (error) {
@@ -214,7 +252,7 @@ export async function connectServers(specs, { log = () => {}, relistMs = RELIST_
       forget(server);
       await previous?.close().catch(() => {});
       const client = openClient(spec);
-      await client.connect(createTransport(spec));
+      await client.connect(createTransport(spec, getToken));
       const listed = await client.listTools(undefined, { cacheMode: 'refresh' });
       clients.set(server, client);
       // The published catalog is what a tenant registers tools from, so a tool
@@ -249,7 +287,11 @@ export async function connectServers(specs, { log = () => {}, relistMs = RELIST_
       const listed = await client.listTools(undefined, { cacheMode: 'refresh' });
       failing.delete(server);
       if (clients.get(server) !== client) return;
-      const row = published.find((entry) => entry.name === server);
+      // ⚠ A LOCAL SERVER'S ROW IS NOT IN `published`. Looking only there made
+      // every relist of a local entry compare against `undefined`, decide the
+      // list had moved, re-adopt it and republish — a change announced every
+      // 30 seconds for a set that never changed.
+      const row = published.find((entry) => entry.name === server) ?? localRows.get(server);
       const next = (listed.tools || []).map((tool) => ({ name: tool.name, description: tool.description || '', inputSchema: tool.inputSchema ?? { type: 'object' } }));
       if (row && JSON.stringify(row.tools) === JSON.stringify(next)) return;
       const entries = adopt(server, client, listed.tools);
@@ -278,11 +320,42 @@ export async function connectServers(specs, { log = () => {}, relistMs = RELIST_
   if (published.length) current = validateCatalog({ servers: published });
 
   return {
-    /** The catalog as of now; `onCatalog` is told of every later one. */
+    /** The catalog as of now; every `onCatalog` listener is told of later ones. */
     get catalog() { return current; },
     clients,
     /** Receive each catalog published after start, e.g. a bridge's `republish`. */
-    onCatalog(fn) { announce = typeof fn === 'function' ? fn : () => {}; },
+    onCatalog(fn) {
+      if (typeof fn !== 'function') return () => {};
+      announce.add(fn);
+      return () => announce.delete(fn);
+    },
+    /**
+     * The servers this machine registered for itself, as
+     * `[{ name, label, tools: [{ name, description, inputSchema }] }]`.
+     *
+     * This is what the plugin registers on the Desktop's own tool runtime; it is
+     * deliberately separate from `catalog`, which is what the tenant sees. A
+     * local entry appears here and never there.
+     */
+    localServers() {
+      return [...localServers]
+        .map((name) => {
+          if (!clients.has(name)) return null;
+          const row = localRows.get(name);
+          // ⚠ THE ROW'S ENTRIES, NOT A BARE NAME LIST. This is what another MCP
+          // client lists, and a tool without its `inputSchema` is a tool a model
+          // has to guess at. The row is maintained by `adopt`, so a server that
+          // relisted is reported with its current set.
+          return { name, label: specsByName.get(name)?.label, tools: (row?.tools ?? []).map((tool) => ({ ...tool })) };
+        })
+        .filter(Boolean);
+    },
+    /** Told whenever a local server's tool set changes, so the plugin can re-register. */
+    onLocalChange(fn) {
+      if (typeof fn !== 'function') return () => {};
+      localChanged.add(fn);
+      return () => localChanged.delete(fn);
+    },
     /**
      * One `tools/call` on a published pair. Errors come back as `isError` results.
      *

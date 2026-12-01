@@ -15,10 +15,36 @@
 // must never depend on the network, or an offline laptop loses its own settings
 // UI.
 
+// ⚠ A __DSH_TRANSPORT__-FREE PACKAGE BY DESIGN: nothing here may import
+// `@deepseek-ai/*`. The naming rule and the tool shape are therefore stated in
+// this file, and `test/local-tools.test.mjs` pins the names it produces.
+import { createHash } from 'node:crypto';
+
 import { connectServers, serveBridge } from './host.mjs';
 import { credentialPath, loadCredential, saveCredential, specsFromConfig } from './host-main.mjs';
 import { editorCodeOf, httpBaseOf, labelOf, pairPageUrl, pairWithBrowser } from './pair.mjs';
 import { fetchGatewayModels, normalizeGatewayUrl, GATEWAY_BASE_URL, syncProvider, removeProvider } from './provider.mjs';
+
+/**
+ * `mcp__<serverName>__<rawName>`, normalized to the harness function-name rules.
+ *
+ * ⚠ THIS IS NOT A SECOND NAMING SCHEME. The tenant side reaches the same shape
+ * through `@deepseek-ai/dsh-mcp-client`'s `publicToolName`; this package cannot
+ * import that (it runs on a machine with no `@deepseek-ai` dependency, by
+ * design), so the same rule is applied here and the tests pin the two outputs
+ * against each other.
+ */
+export function publicToolName(serverName, rawName) {
+  const joined = `mcp__${serverName}__${rawName}`;
+  const normalized = joined.replace(/[^A-Za-z0-9_-]/g, '_');
+  if (normalized === joined && normalized.length <= 64) return normalized;
+  // ⚠ THE HASH IS OVER THE IDENTITY PAIR, NOT THE JOINED STRING, and the suffix
+  // is appended after truncating to leave room for it. Both details are what the
+  // SDK does; a different input here would produce a different name for the same
+  // tool than the tenant side registers, and the two sides would disagree.
+  const hash = createHash('sha256').update(`${serverName}\0${rawName}`).digest('hex').slice(0, 12);
+  return `${normalized.slice(0, 64 - 12 - 1)}_${hash}`;
+}
 
 export const name = 'dragonbyte';
 // ⚠ `settings` AND `credentials` ARE OPTIONAL, NOT REQUIRED. They are what makes
@@ -98,6 +124,10 @@ export function serverConfigText(specs) {
       servers[spec.name] = {
         ...(typeof spec.type === 'string' ? { type: spec.type } : {}),
         url: spec.url,
+        // ⚠ `local` IS SHOWN, OR A SAVE SILENTLY DROPS IT. The panel round-trips
+        // through this text, so an entry that arrived marked local would come
+        // back unmarked and start publishing upward on the next connect.
+        ...(spec.local === true ? { local: true } : {}),
         ...(Object.keys(spec.headers ?? {}).length ? { headers: spec.headers } : {}),
       };
     } else {
@@ -105,6 +135,7 @@ export function serverConfigText(specs) {
         command: spec.command,
         ...(spec.args?.length ? { args: spec.args } : {}),
         ...(Object.keys(spec.env ?? {}).length ? { env: spec.env } : {}),
+        ...(spec.local === true ? { local: true } : {}),
       };
     }
   }
@@ -121,6 +152,10 @@ function apply(ctx, config = {}) {
     status: 'idle',
     error: '',
     connecting: null,
+    // Tools registered on this Host for the machine's own agent: public name ->
+    // disposer. Kept so a changed address or a changed tool list can be swapped
+    // without leaving a stale definition answering.
+    localTools: new Map(),
     // Filled by the `settings`/`credentials` injection below; null on a Host
     // that has no model settings surface.
     models: null,
@@ -193,7 +228,55 @@ function apply(ctx, config = {}) {
     state.session?.close?.();
     state.session = null;
     if (state.catalog) { await state.catalog.close?.().catch(() => {}); state.catalog = null; }
+    for (const dispose of state.localTools.values()) { try { dispose(); } catch {} }
+    state.localTools.clear();
     state.status = 'idle';
+  }
+
+  /**
+   * Register the machine's own MCP tools on this Host's tool runtime.
+   *
+   * ⚠ THE OLD GENERATION IS DISPOSED BEFORE THE NEW ONE IS REGISTERED, and a
+   * tool that left the list is removed rather than left registered to fail at
+   * call time. A re-pair under a different address replaces `dbt1`, and the new
+   * account's tool set is a different set — keeping the old definitions would
+   * leave a person looking at another account's tools until the app restarts.
+   *
+   * ⚠ NO TOOL RUNTIME IS NOT AN ERROR. A Host without the `tools` service (a
+   * bare harness) still serves the bridge; it simply has no agent to register on.
+   */
+  function syncLocalTools(catalog) {
+    const toolsService = state.tools;
+    if (!toolsService || typeof toolsService.register !== 'function') return;
+    const wanted = [];
+    for (const server of catalog.localServers()) {
+      for (const tool of server.tools) {
+        // ⚠ THE SAME `mcp__dragonbyte_…` CONVENTION THE TENANT SIDE USES. A model
+        // must not need a second rule for "tools that live on the server", and a
+        // prefix is how a public name keeps saying which family it belongs to.
+        const publicName = publicToolName('dragonbyte', `${server.name}__${tool.name}`);
+        wanted.push({ publicName, server: server.name, rawName: tool.name });
+      }
+    }
+    for (const [name, dispose] of state.localTools) {
+      if (wanted.some((entry) => entry.publicName === name)) continue;
+      try { dispose(); } catch {}
+      state.localTools.delete(name);
+    }
+    for (const entry of wanted) {
+      if (state.localTools.has(entry.publicName)) continue;
+      try {
+        const dispose = toolsService.register({
+          name: entry.publicName,
+          description: `DragonByte MCP tool ${entry.server}/${entry.rawName}`,
+          inputSchema: { type: 'object', additionalProperties: true },
+          execute: async (args) => catalog.call(entry.server, entry.rawName, args ?? {}),
+        });
+        state.localTools.set(entry.publicName, dispose);
+      } catch (error) {
+        state.error = error?.message || String(error);
+      }
+    }
   }
 
   async function start() {
@@ -230,9 +313,23 @@ function apply(ctx, config = {}) {
       // stays "configured but not connected" and says so.
       if (!specs.length) { state.status = 'no-servers'; return; }
       state.status = 'connecting';
-      const catalog = await connectServers(specs, { log: () => {} });
+      // ⚠ THE TOKEN IS READ HERE, NOT FROZEN INTO A HEADER. A local entry's
+      // `Authorization` carries the placeholder, and this is what resolves it to
+      // the token that is live at the moment each transport is built — including
+      // the one a later `reconnect` builds after a rotation.
+      const catalog = await connectServers(specs, { log: () => {}, getToken: () => state.credential?.token ?? '' });
       state.catalog = catalog;
-      if (!catalog.catalog.servers.length) { state.status = 'no-servers'; await catalog.close(); state.catalog = null; return; }
+      catalog.onLocalChange(() => { syncLocalTools(catalog); });
+      syncLocalTools(catalog);
+      // ⚠ A LOCAL ENTRY IS STILL A REASON TO DIAL THE BRIDGE. `catalog.servers`
+      // holds only what is published upward, so a machine whose entries are all
+      // local — the desktop whose tools all live on edge01 — would stop here and
+      // never appear in the tenant's device list, though its tools are already
+      // registered. The socket is also what renews the token and answers the
+      // `config` frame, so skipping it strands the credential.
+      if (!catalog.catalog.servers.length && !catalog.localServers().length) {
+        state.status = 'no-servers'; await catalog.close(); state.catalog = null; return;
+      }
       state.session = serveBridge({
         url: bridgeUrl,
         token: state.credential.token,
@@ -252,6 +349,13 @@ function apply(ctx, config = {}) {
       });
       const session = state.session;
       catalog.onCatalog((next) => session.republish(next));
+      // ⚠ THE DESKTOP DID NOT PERSIST A REFRESHED TOKEN, AND THAT WAS A BUG.
+      // `host-main.mjs` wired this; this file did not, so a token the bridge
+      // rotated was held only in memory. The next restart then presented the
+      // expired one and every call failed until the machine was paired again.
+      session.onRefresh?.(({ token, expiresAt }) => {
+        void commitCredential({ ...(state.credential ?? {}), token, expiresAt }).catch(() => {});
+      });
       state.status = 'connected';
       state.error = '';
     })().catch((error) => {
@@ -448,6 +552,17 @@ function apply(ctx, config = {}) {
       await start();
     }).catch(() => {});
     scope.effect(() => () => { state.models = null; }, 'dragonbyte: model registration');
+  });
+
+  // ⚠ THE TOOL RUNTIME IS A SEPARATE INJECTION FROM MODEL SETTINGS. A Host can
+  // have one and not the other, and a local server's tools are useful on a Host
+  // that registers no models at all.
+  if (typeof ctx.inject === 'function') ctx.inject(['tools'], (scope) => {
+    state.tools = scope.tools;
+    // A catalog built before `tools` arrived has no registrations yet; this is
+    // what registers the tools of a machine that paired on a previous run.
+    if (state.catalog) syncLocalTools(state.catalog);
+    scope.effect(() => () => { state.tools = null; }, 'dragonbyte: local tools');
   });
 
   void load().then(() => start()).catch(() => {});

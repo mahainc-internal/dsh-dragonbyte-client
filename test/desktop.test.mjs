@@ -96,6 +96,15 @@ test('the panel shows what it holds as the same document shape', () => {
   // Round-trip: what the panel shows parses back to the same specs.
   assert.deepEqual(parseServerConfig(text).map((s) => s.name), ['ios', 'fs']);
   assert.deepEqual(JSON.parse(serverConfigText([])), { mcpServers: {} });
+  // ⚠ THE DIRECTION SURVIVES THE PANEL. `local` is not a transport field, so a
+  // text round-trip that dropped it would turn an edge01 entry back into one the
+  // tenant is given — a tool that calls its own server.
+  const localText = serverConfigText([
+    { name: 'edge', transport: 'http', url: 'https://e/mcp', local: true },
+    { name: 'fs', transport: 'stdio', command: 'npx', local: true },
+  ]);
+  assert.deepEqual(JSON.parse(localText).mcpServers.edge, { url: 'https://e/mcp', local: true });
+  assert.equal(parseServerConfig(localText).every((s) => s.local === true), true);
 });
 
 test('the machine names itself by hostname, unless a label is configured', () => {

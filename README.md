@@ -129,6 +129,38 @@ avoids.
 Not supported, and refused rather than half-connected: legacy SSE transport,
 OAuth-protected servers, and anything that is not one of the two rows above.
 
+### Tools on edge01: mark the entry `local`
+
+An entry with `"local": true` is connected and registered on **this machine's**
+agent, and is **not** published to a tenant. It exists for a server that lives on
+the far side of the bridge — edge01's MCP endpoint, the GPU box — because
+publishing one would hand the tenant a tool that calls back into the server that
+served it: a loop, not a capability.
+
+```json
+{
+  "mcpServers": {
+    "edge01": {
+      "url": "https://edge01.snapai.app/dragonbyte/mcp",
+      "headers": { "Authorization": "Bearer ${dbt1}" },
+      "local": true
+    }
+  }
+}
+```
+
+`${dbt1}` is a placeholder, not a token. It is replaced with the live device
+token when the transport is built, so a rotation reaches the next connect and
+nothing with a seven-day expiry is written into a saved `.mcp.json`. The tools
+then appear as `mcp__dragonbyte_edge01__<tool>`, named by the same
+`mcp__dragonbyte_…` rule the tenant side uses.
+
+**The tool set is decided by the signed-in email, not by the entry.** The
+endpoint verifies the token, reads the address out of it, and answers
+`tools/list` with what that address may call. Re-pairing under another account
+replaces the token, and the client disposes the old registrations and re-lists,
+so no tool from the previous account stays registered.
+
 Limits worth knowing before you plan around them:
 
 - **16 servers** per machine; a name must match `[a-z][a-z0-9-]{0,31}`.
@@ -166,11 +198,48 @@ dsh-dragonbyte-host --bridge wss://edge01.snapai.app/dragonbyte/ws
 | `--mcp <mcp.json>` | a standard `{ "mcpServers": { … } }` file instead of the saved list |
 | `--name <name>` | what the tenant's device list calls this machine (default: its hostname) |
 | `--tenant <id>` | required only when this address owns more than one tenant |
+| `--serve` | also answer this machine's MCP clients on a loopback HTTP listener (see below) |
 | `DSH_DRAGONBYTE_TOKEN` | skips the browser and uses a device token you already hold |
 | `DSH_DRAGONBYTE_CONFIG_DIR` | where `credential.json` lives |
+| `DSH_DRAGONBYTE_SERVE_PORT` | listener port for `--serve` (default `3505`) |
+| `DSH_DRAGONBYTE_SERVE_HOST` | listener host; must be loopback, refused by name otherwise |
+| `DSH_DRAGONBYTE_SERVE_PATH` | listener path (default `/mcp`) |
 
 `--help` exits without prompting, and a run with a saved credential never asks
 for input — which is what lets it run under a supervisor or a login item.
+
+## Let another agent on this machine use the same servers
+
+`--serve` publishes this machine's servers — published **and** `local` entries —
+as one MCP endpoint on `127.0.0.1:3505/mcp`. A second agent (a CLI, an editor, a
+DSH Desktop) connects with:
+
+```json
+{ "mcpServers": {
+    "edge01-agent": { "url": "http://127.0.0.1:3505/mcp" } } }
+```
+
+Tools are named `mcp__<server>__<tool>`, so two servers offering `run` stay
+distinct. **The bind address is the access boundary**: there is no token, because
+there is no remote caller, and a host setting that is not loopback (`0.0.0.0`,
+a tailnet address) is refused by name rather than honoured — that would put every
+one of this machine's tools, including anything holding a credential, on the LAN
+unauthenticated.
+
+**The listener and the bridge share one set of server connections.** A stdio
+server is spawned once; both doors dispatch to it, and a server that dropped its
+session and reconnected is the same live one on both.
+
+**A tool list change is announced.** The endpoint advertises
+`tools/list_changed: true` and holds `GET /mcp` (`Accept: text/event-stream`) as
+an SSE stream, sending `notifications/tools/list_changed` when the flattened list
+really changes — a relist that found the same tools sends nothing. `GET` without
+that `Accept` header, and `DELETE`, answer 405. `GET /healthz` reports
+`{ ok, tools }`.
+
+The edge01 endpoint this machine also dials stays `listChanged: false`: it is
+stateless by design, and the client's 30-second relist is what carries a grant
+change to it.
 
 ## Revoking a machine
 

@@ -22,6 +22,7 @@ import process from 'node:process';
 import { createInterface } from 'node:readline/promises';
 
 import { connectServers, fetchServers, serveBridge } from './host.mjs';
+import { serveLocalMcp } from './serve.mjs';
 import { pairWithBrowser } from './pair.mjs';
 
 /**
@@ -70,7 +71,7 @@ function readlineAsk() {
 }
 
 function parseArgs(argv) {
-  const args = { bridge: '', mcp: '', tenant: '', name: '' };
+  const args = { bridge: '', mcp: '', tenant: '', name: '', serve: false };
   for (let index = 0; index < argv.length; index += 1) {
     const flag = argv[index];
     const value = argv[index + 1];
@@ -82,6 +83,10 @@ function parseArgs(argv) {
     else if (flag === '--mcp') { args.mcp = value ?? ''; index += 1; }
     else if (flag === '--tenant') { args.tenant = value ?? ''; index += 1; }
     else if (flag === '--name') { args.name = value ?? ''; index += 1; }
+    // ⚠ A FLAG RATHER THAN A DEFAULT-ON LISTENER. A machine that runs this to
+    // share its servers with a tenant should not silently open a second door to
+    // them; the person who wants both agents asks for it.
+    else if (flag === '--serve') args.serve = true;
     else if (flag === '--help' || flag === '-h') args.help = true;
   }
   return args;
@@ -103,7 +108,12 @@ function specList(servers, source) {
   if (!servers || typeof servers !== 'object') throw new Error(`${source} must contain an "mcpServers" object`);
   return Object.entries(servers).map(([name, spec]) => {
     if (!SERVER_NAME.test(name)) throw new Error(`server name "${name}" must match [a-z][a-z0-9-]{0,31}`);
-    if (spec?.command) return { name, label: spec.label, transport: 'stdio', command: spec.command, args: spec.args ?? [], env: spec.env ?? {} };
+    // ⚠ `local` IS A DIRECTION, NOT A TRANSPORT DETAIL. An entry marked local is
+    // connected for this machine's own agent and never published to a tenant;
+    // leaving it unmarked is what would send an edge01 endpoint back up the
+    // bridge and hand the tenant a tool that dials its own server in a loop.
+    const local = spec?.local === true;
+    if (spec?.command) return { name, label: spec.label, transport: 'stdio', command: spec.command, args: spec.args ?? [], env: spec.env ?? {}, ...(local ? { local } : {}) };
     // ⚠ `type` IS CARRIED, NOT INTERPRETED. `url` already decides the transport,
     // so a `type` of `streamable-http` adds nothing to how the server connects —
     // but a panel that pastes a file and shows it back stripped of a field reads
@@ -112,6 +122,7 @@ function specList(servers, source) {
     if (spec?.url) return {
       name, label: spec.label, transport: 'http', url: spec.url, headers: spec.headers ?? {},
       ...(typeof spec.type === 'string' ? { type: spec.type } : {}),
+      ...(local ? { local } : {}),
     };
     throw new Error(`server "${name}" needs either "command" (stdio) or "url" (HTTP)`);
   });
@@ -192,9 +203,10 @@ export async function promptServers(ask, log = console.log) {
 export async function main(argv = process.argv.slice(2), env = process.env, io = {}) {
   const args = parseArgs(argv);
   if (args.help) {
-    console.log('usage: dsh-dragonbyte-host [--bridge <wss url>] [--mcp <mcp.json>] [--name <machine name>]');
+    console.log('usage: dsh-dragonbyte-host [--bridge <wss url>] [--mcp <mcp.json>] [--name <machine name>] [--serve]');
     console.log('The first run opens a browser to pair this machine; nothing has to be copied.');
     console.log('--name sets what the tenant\'s device list calls this machine (default: its hostname).');
+    console.log('--serve also answers this machine\'s MCP clients on DSH_DRAGONBYTE_SERVE_HOST:PORT (loopback only).');
     console.log('The credential is saved in ~/.config/dsh-dragonbyte and renewed by itself.');
     return 0;
   }
@@ -266,11 +278,49 @@ export async function main(argv = process.argv.slice(2), env = process.env, io =
   const specs = mcpServers?.length
     ? specsFromConfig({ mcpServers: Object.fromEntries(mcpServers.map((entry) => [entry.name, entry])) })
     : args.mcp ? serverSpecs(args.mcp) : await promptServers(ask);
-  const { catalog, call, close, onCatalog } = await connectServers(specs, { log: (line) => console.log(line) });
-  if (!catalog.servers.length) {
+  // ⚠ THE HEADLESS HOST RESOLVES `${dbt1}` TOO. A local entry carries the
+  // placeholder in its `Authorization` header, and without a provider the header
+  // goes out literally and edge01 answers 401 — a machine that looks paired and
+  // fails every call.
+  // ⚠ THE HANDLE, NOT A DESTRUCTURED `catalog`. `catalog` is a getter that
+  // returns the CURRENT catalog; destructuring reads it once, so the value would
+  // freeze at start and a server that relisted mid-run would never reach the
+  // bridge or the local listener. The bridge is handed `machine.catalog` — a
+  // snapshot — on purpose, because `republish` is how a later one arrives.
+  const machine = await connectServers(specs, {
+    log: (line) => console.log(line),
+    getToken: () => credential.token ?? '',
+  });
+  const { call, close, onCatalog, onLocalChange, localServers } = machine;
+  // ⚠ A LOCAL-ONLY MACHINE STILL DIALS. Its published catalog is empty by
+  // design; stopping here would leave it out of the tenant's device list and
+  // stop the token renewing, though its tools are the ones it exists for.
+  if (!machine.catalog.servers.length && !localServers().length) {
     await close();
-    throw new Error('no configured MCP server connected; nothing to publish');
+    throw new Error('no configured MCP server connected; nothing to serve');
   }
+
+  // ⚠ THE LISTENER AND THE BRIDGE SHARE ONE SET OF CLIENTS. `connection` here is
+  // what `connectServers` returned, so a server that reconnected is the same
+  // live one on both doors; a second set of connections would double-spawn every
+  // stdio server. Started only when asked, and loopback-only by construction.
+  const localServe = args.serve
+    ? await serveLocalMcp({
+      connection: { catalog: () => machine.catalog, localServers, call },
+      // ⚠ `env`, NOT `process.env`. `serveOptions` reads the port and host from
+      // what it is given, and passing the process environment made every
+      // setting a caller supplied — a test's port, a Host's override — silently
+      // ignored in favour of whatever the ambient shell had.
+      env,
+      log: (line) => console.log(line),
+    })
+    : null;
+  // ⚠ BOTH DOORS ARE TOLD, AND NEITHER REPLACES THE OTHER. `onCatalog` used to
+  // be one slot; with a listener set each subscriber is registered once here.
+  // A tool that appeared on any server — published or local — reaches the
+  // tenant's catalog and this machine's own clients on the same event.
+  onCatalog(() => localServe?.notifyIfChanged());
+  onLocalChange(() => localServe?.notifyIfChanged());
 
   const session = serveBridge({
     url: bridge,
@@ -278,7 +328,10 @@ export async function main(argv = process.argv.slice(2), env = process.env, io =
     refreshToken: credential.refreshToken ?? '',
     expiresAt: credential.expiresAt ?? 0,
     tenantId: credential.tenantId || args.tenant || '',
-    catalog,
+    // ⚠ A SNAPSHOT HERE, EVERY LATER ONE THROUGH `onCatalog`. `serveBridge`
+    // reads `.servers` from what it is given; the living getter is for the
+    // local listener, which must see a relist immediately.
+    catalog: machine.catalog,
     call,
     connect,
     log: (line) => console.log(line),
@@ -297,11 +350,16 @@ export async function main(argv = process.argv.slice(2), env = process.env, io =
     void saveCredential({ ...credential, token, expiresAt }, env, io);
   });
 
-  const shutdown = async () => { session.close(); await close(); process.exit(0); };
+  const stop = async () => { session.close(); await localServe?.close(); await close(); };
+  const shutdown = async () => { await stop(); process.exit(0); };
   for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, shutdown);
-  // The caller owns the lifetime: `main` resolves once the bridge is serving, so
-  // a test can drive it without a process that never exits.
-  return session;
+  // ⚠ THE RETURNED HANDLE CLOSES BOTH DOORS. `service.shutdown` is what lets the
+  // bridge's own control route end this listener too; `main`'s callers (a test,
+  // or a Host) had no way to release the serve socket, so a booted test hung the
+  // runner rather than failing. The caller owns the lifetime: `main` resolves
+  // once the bridge is serving, so a test can drive it without a process that
+  // never exits.
+  return { ...session, stop: async () => { await stop(); } };
 }
 
 // ⚠ BOTH SIDES ARE RESOLVED, AND `import.meta.url` IS ALREADY ONE. Node

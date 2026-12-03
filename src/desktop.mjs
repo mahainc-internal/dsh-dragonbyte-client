@@ -355,26 +355,32 @@ function apply(ctx, config = {}) {
       // The credential holds the spec objects `connectServers` takes, so
       // re-parsing them as a `{command|url}` config would read a stdio spec as
       // a server that "needs either command or url".
-      // ⚠ THE LIST IS READ FROM THE EDITOR BEFORE EACH CONNECT. A list saved on
-      // the bridge after this machine last ran is what the person meant; the
-      // copy in the credential is a cache for an offline start.
-      try {
-        const code = await editorCodeOf({ bridgeUrl, token: state.credential.token });
-        if (code) {
-          const url = `${httpBaseOf(bridgeUrl)}/dragonbyte/pair/servers?code=${encodeURIComponent(code)}`;
-          const response = await fetch(url, { cache: 'no-store' });
-          if (response.ok) {
-            const body = await response.json();
-            // ⚠ AN EMPTY LIST IS AN ANSWER, NOT A MISS. A person who deletes
-            // every server means to share none; keeping the cached copy would
-            // publish a list they just removed.
-            if (Array.isArray(body?.mcpServers)) {
-              await commitCredential({ ...(state.credential ?? {}), mcpServers: body.mcpServers });
+      // ⚠ THE CREDENTIAL'S LIST IS THE TRUTH, EVEN WHEN IT IS EMPTY. The bridge
+      // record seeds only a credential that has no `mcpServers` field at all (a
+      // hand-built file, a lost one). It used to be read on every start and
+      // committed unconditionally, so a record that was empty — a device that
+      // never saved, or one whose entry another host sharing the same device id
+      // overwrote — erased the saved list on the next app update. An empty array
+      // is a person's answer ("share nothing"), not a missing value.
+      const hasSaved = Array.isArray(state.credential?.mcpServers);
+      let saved = hasSaved ? state.credential.mcpServers : [];
+      if (!hasSaved) {
+        try {
+          const code = await editorCodeOf({ bridgeUrl, token: state.credential.token });
+          if (code) {
+            const url = `${httpBaseOf(bridgeUrl)}/dragonbyte/pair/servers?code=${encodeURIComponent(code)}`;
+            const response = await fetch(url, { cache: 'no-store' });
+            if (response.ok) {
+              const body = await response.json();
+              const seeded = Array.isArray(body?.mcpServers) ? body.mcpServers : [];
+              if (seeded.length) {
+                await commitCredential({ ...(state.credential ?? {}), mcpServers: seeded });
+                saved = seeded;
+              }
             }
           }
-        }
-      } catch { /* offline: keep the cached list, which is what lets it start */ }
-      const saved = Array.isArray(state.credential.mcpServers) ? state.credential.mcpServers : [];
+        } catch { /* offline: there is nothing to seed */ }
+      }
       // ⚠ THE EDGE ENTRY IS A DEFAULT BESIDE THE SAVED LIST, NEVER IN IT. A
       // person who deletes every server means it only while this endpoint is not
       // the thing they are sharing; keeping the two apart is what stops a save
@@ -428,7 +434,12 @@ function apply(ctx, config = {}) {
         // held an open MCP connection, showed nothing, and never dialed the
         // bridge. `host-main.mjs` has always passed this line.
         connect: (url, { headers }) => new WebSocket(url, { headers }),
-        onServers: (servers) => { state.credential.mcpServers = servers; },
+        // ⚠ THE BRIDGE'S `servers` FRAME IS AN ECHO, NOT AN EDIT. It answers the
+        // record this device already saved, so applying it would copy a stale or
+        // foreign entry back into memory — and the next token refresh persists
+        // memory. Every real change goes through `saveServers`, which commits the
+        // credential and restarts; the frame only triggers the re-list below.
+        // (Ignoring it is `serveBridge`'s default, named here on purpose.)
         // ⚠ A ROTATED TOKEN INVALIDATES THE EDGE01 CONNECTION THAT USED THE OLD
         // ONE. The local entry's `${dbt1}` was resolved when its transport was
         // built, so without this the machine keeps speaking as the previous
@@ -519,11 +530,17 @@ function apply(ctx, config = {}) {
    */
   async function saveServers(text) {
     const specs = parseServerConfig(text);
+    // ⚠ THE BRIDGE GETS ONLY WHAT A TENANT MAY CALL. The editor round-trips the
+    // default edge entry (`local: true`) so a save does not drop it, but writing
+    // that entry into this device's bridge record turns a default beside the
+    // saved list into a saved server: a later start (or a record that outlives
+    // this one) shows edge01 as if someone had typed it.
+    const publishable = specs.filter((spec) => spec.local !== true);
     // ⚠ A REFUSED LIST IS THE PANEL'S 400, NOT A 500. `editorCodeOf` takes the
     // constructor so a bridge message stays the status a caller sees; a plain
     // Error here would report "the bridge refused that server list" as an
     // internal failure and lose the one sentence that says what to fix.
-    await editorCodeOf({ bridgeUrl, token: state.credential?.token, mcpServers: specs, fail: badRequest });
+    await editorCodeOf({ bridgeUrl, token: state.credential?.token, mcpServers: publishable, fail: badRequest });
     await commitCredential({ ...(state.credential ?? {}), mcpServers: specs });
     await start();
   }
@@ -560,8 +577,11 @@ function apply(ctx, config = {}) {
     // with alike hostnames sets `DSH_DRAGONBYTE_LABEL` to tell them apart.
     label: labelOf(),
     // The list as the document a person pastes, because this panel is where it
-    // is edited. The credential holds specs; the panel holds `.mcp.json` text.
-    servers: serverConfigText(state.credential?.mcpServers),
+    // is edited. ⚠ THE CODE-BUILT DEFAULT IS NOT IN IT. An `edge01` entry marked
+    // local is rebuilt on every start, so showing it would make a save persist
+    // it as if someone had typed it. An `edge01` the person saved themselves has
+    // no `local` flag and stays visible.
+    servers: serverConfigText((state.credential?.mcpServers ?? []).filter((spec) => !(spec?.local === true && spec?.name === 'edge01'))),
     credentialPath: credentialPath(),
     // ⚠ A COUNT, NOT THE MODELS. The panel edits which gateway is asked and
     // reports whether asking produced models, with a failure sentence when it

@@ -69,8 +69,11 @@ answer it wrongly.
 already uses — `{ "mcpServers": { "name": { "url": … } } }` or
 `{ "command": …, "args": […] }`, with optional `headers` and `env`; the bare
 inner object is accepted too. **Save servers** writes the list to the bridge
-first — the bridge is what every start reads it from — and only then to the
-local credential, which is the copy an offline start uses. Deleting every entry
+first — a refused list never looks saved — and only then to the local
+credential, which is what this machine holds. **The credential is the source of
+truth; the bridge record is only a seed for a credential that has no list field
+at all** (a hand-built or lost file) and never replaces a list already on disk —
+neither an empty one nor one the person emptied on purpose. Deleting every entry
 is a real answer: the machine stops sharing and says so instead of publishing an
 empty catalog.
 
@@ -194,7 +197,17 @@ alike.
 for a server that must not be handed to a tenant: edge01's MCP endpoint (a
 published one hands the tenant a tool that calls back into the server that served
 it — a loop, not a capability), or a server only this machine can reach, such as
-a loopback port a tenant could never dial.
+a loopback port a tenant could never dial. A `local` entry is **not** written
+into this device's bridge record — the record holds only what a tenant may
+call — and the default `edge01` entry is rebuilt on every start rather than
+saved, so it never appears in the editor or comes back as a saved server.
+
+**Deleting every entry in Settings is the machine's answer, not the bridge's.**
+The credential holds the empty list (with the `local` entries the machine also
+has), the plugin stops sharing and says so, and that empty list is saved to the
+bridge record too. A start never reads the bridge record back over a list field
+that is present — so a record left empty by a save and one that was never
+written look the same to a running machine, and neither erases what it holds.
 
 `${dbt1}` is a placeholder, not a token. It is replaced with the live device
 token when the transport is built, so a rotation reaches the next connect and
@@ -224,7 +237,7 @@ Limits worth knowing before you plan around them:
 | What | Where |
 | --- | --- |
 | the device token and tenant binding | `~/.config/dsh-dragonbyte/credential.json` (0600) |
-| the MCP server list | the bridge's paired-device store, typed in `Settings -> DragonByte` and cached in the credential for an offline start |
+| the MCP server list | `Settings -> DragonByte`, held in the credential and mirrored to the bridge's paired-device store so the tenant can call it |
 | revocation | `Settings -> DragonByte -> Disconnect` |
 
 Override the config location with `DSH_DRAGONBYTE_CONFIG_DIR`.

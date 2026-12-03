@@ -530,17 +530,14 @@ function apply(ctx, config = {}) {
    */
   async function saveServers(text) {
     const specs = parseServerConfig(text);
-    // ⚠ THE BRIDGE GETS ONLY WHAT A TENANT MAY CALL. The editor round-trips the
-    // default edge entry (`local: true`) so a save does not drop it, but writing
-    // that entry into this device's bridge record turns a default beside the
-    // saved list into a saved server: a later start (or a record that outlives
-    // this one) shows edge01 as if someone had typed it.
-    const publishable = specs.filter((spec) => spec.local !== true);
     // ⚠ A REFUSED LIST IS THE PANEL'S 400, NOT A 500. `editorCodeOf` takes the
     // constructor so a bridge message stays the status a caller sees; a plain
     // Error here would report "the bridge refused that server list" as an
     // internal failure and lose the one sentence that says what to fix.
-    await editorCodeOf({ bridgeUrl, token: state.credential?.token, mcpServers: publishable, fail: badRequest });
+    // ⚠ THE WHOLE LIST IS MIRRORED, `local` ENTRIES INCLUDED. The record is this
+    // machine's settings, and `local` already decides what is published; keeping
+    // a local entry out of the mirror would make a restored credential lose it.
+    await editorCodeOf({ bridgeUrl, token: state.credential?.token, mcpServers: specs, fail: badRequest });
     await commitCredential({ ...(state.credential ?? {}), mcpServers: specs });
     await start();
   }
@@ -577,11 +574,10 @@ function apply(ctx, config = {}) {
     // with alike hostnames sets `DSH_DRAGONBYTE_LABEL` to tell them apart.
     label: labelOf(),
     // The list as the document a person pastes, because this panel is where it
-    // is edited. ⚠ THE CODE-BUILT DEFAULT IS NOT IN IT. An `edge01` entry marked
-    // local is rebuilt on every start, so showing it would make a save persist
-    // it as if someone had typed it. An `edge01` the person saved themselves has
-    // no `local` flag and stays visible.
-    servers: serverConfigText((state.credential?.mcpServers ?? []).filter((spec) => !(spec?.local === true && spec?.name === 'edge01'))),
+    // is edited. ⚠ THE CREDENTIAL'S LIST IS SHOWN WHOLE. An `edge01` entry a start
+    // added stays in the box because the credential holds it, and a save keeps it
+    // — hiding it would make the editor show less than the file it edits.
+    servers: serverConfigText(state.credential?.mcpServers),
     credentialPath: credentialPath(),
     // ⚠ A COUNT, NOT THE MODELS. The panel edits which gateway is asked and
     // reports whether asking produced models, with a failure sentence when it

@@ -75,18 +75,17 @@ export function publicToolName(server, tool) {
  * sees in its own `.mcp.json`.
  */
 export function listTools({ localServers = () => [], catalog = () => ({ servers: [] }) } = {}) {
+  // ⚠ THE PUBLISHED LIST AND THE LOCAL LIST OVERLAP NOW. A server published to
+  // the tenant is also registered on this machine, so `localServers()` returns it
+  // too — iterating both would offer every published tool twice and trip the
+  // duplicate guard below. One pass over the union, keyed by name, is the fix.
+  const byName = new Map();
+  for (const server of catalog().servers || []) byName.set(server.name, server);
+  for (const server of localServers() || []) byName.set(server.name, server);
   const tools = [];
-  for (const server of catalog().servers || []) {
+  for (const server of byName.values()) {
     for (const tool of server.tools || []) {
-      tools.push({ ...tool, name: publicToolName(server.name, tool.name), server: server.name, rawName: tool.name });
-    }
-  }
-  // ⚠ LOCAL ENTRIES ARE SERVED HERE AND NOT TO A TENANT. That is the opposite of
-  // the bridge's rule on purpose: `local` means "do not publish upward", and this
-  // listener is downward, to this machine's own clients.
-  for (const server of localServers() || []) {
-    for (const tool of server.tools || []) {
-      tools.push({ ...tool, name: publicToolName(server.name, tool.name), server: server.name, rawName: tool.rawName ?? tool.name });
+      tools.push({ ...tool, name: publicToolName(server.name, tool.rawName ?? tool.name), server: server.name, rawName: tool.rawName ?? tool.name });
     }
   }
   const seen = new Set();

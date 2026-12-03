@@ -12,38 +12,16 @@
  * same path a desktop takes, not a stub of `connectServers`.
  */
 import assert from 'node:assert/strict';
-import http from 'node:http';
 import test from 'node:test';
 
 import { connectServers } from '../src/host.mjs';
-
-/** The smallest server a `StreamableHTTPClientTransport` will finish a handshake with. */
-async function minimalMcpServer() {
-  const server = http.createServer(async (req, res) => {
-    const chunks = [];
-    for await (const chunk of req) chunks.push(chunk);
-    const message = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
-    const reply = (result) => {
-      const body = JSON.stringify({ jsonrpc: '2.0', id: message.id, result });
-      res.writeHead(200, { 'content-type': 'application/json', 'mcp-session-id': 'test-session', 'content-length': String(Buffer.byteLength(body)) });
-      res.end(body);
-    };
-    if (message.id === undefined) { res.writeHead(202); res.end(); return; }
-    if (message.method === 'initialize') return reply({ protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'test', version: '1' } });
-    if (message.method === 'tools/list') return reply({ tools: [{ name: 'whoami', description: 'who', inputSchema: { type: 'object' } }] });
-    if (message.method === 'tools/call') return reply({ content: [{ type: 'text', text: 'ok' }] });
-    const body = JSON.stringify({ jsonrpc: '2.0', id: message.id, error: { code: -32601, message: 'no' } });
-    res.writeHead(200, { 'content-type': 'application/json' }); res.end(body);
-  });
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  return { server, url: `http://127.0.0.1:${server.address().port}/mcp` };
-}
+import { minimalMcpServer } from './mcp-fixture.mjs';
 
 test('a local entry connects, publishes nothing, and is the reason to dial', async () => {
-  const { server, url } = await minimalMcpServer();
+  const mcp = await minimalMcpServer();
   try {
     const catalog = await connectServers(
-      [{ name: 'edge', transport: 'http', url, local: true }],
+      [{ name: 'edge', transport: 'http', url: mcp.url, local: true }],
       { log: () => {}, getToken: () => 'tok' },
     );
     try {
@@ -55,7 +33,7 @@ test('a local entry connects, publishes nothing, and is the reason to dial', asy
       assert.deepEqual(local.map((entry) => ({ name: entry.name, tools: entry.tools.map((tool) => tool.name) })),
         [{ name: 'edge', tools: ['whoami'] }]);
     } finally { await catalog.close(); }
-  } finally { server.close(); }
+  } finally { await mcp.close(); }
 });
 
 test('a catalog with nothing at all still reports nothing, both ways', async () => {

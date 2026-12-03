@@ -21,9 +21,54 @@ import { pathToFileURL } from 'node:url';
 import process from 'node:process';
 import { createInterface } from 'node:readline/promises';
 
-import { connectServers, fetchServers, serveBridge } from './host.mjs';
+import { connectServers, fetchServers, serveBridge, TOKEN_PLACEHOLDER } from './host.mjs';
 import { serveLocalMcp } from './serve.mjs';
 import { pairWithBrowser } from './pair.mjs';
+
+/** The edge01 MCP endpoint this machine reaches as itself, unless told otherwise. */
+export const DEFAULT_EDGE_URL = 'https://edge01.snapai.app/dragonbyte/mcp';
+
+/**
+ * The edge01 endpoint as a `local` entry, or `null` when it is switched off.
+ *
+ * ⚠ THIS IS A DEFAULT, NOT A SAVED SERVER, AND THE TWO ARE SEPARATE LISTS. A
+ * saved list belongs to the person who typed it; mixing this in would either
+ * overwrite it on the next save or be quietly dropped by it. `start()` appends
+ * this to whatever was saved, and a tool rename is then the app's business
+ * rather than something a person has to retype.
+ *
+ * ⚠ `local` IS A DIRECTION, NOT A PREFERENCE. Published upward, this entry hands
+ * a tenant a tool that dials back into the server that served it — a loop.
+ * `local` keeps it on this machine.
+ *
+ * ⚠ THE TOKEN IS THE PLACEHOLDER, NEVER A COPY. The device token lives seven
+ * days; baked into a spec it is a credential that dies silently. `${dbt1}` is
+ * resolved when a transport is built, so a rotation reaches the next connect.
+ */
+export function defaultEdgeServer(env = process.env) {
+  const url = String(env.DSH_DRAGONBYTE_EDGE_URL ?? DEFAULT_EDGE_URL).trim();
+  // A bare `off`/`none`/`0` is how a machine that wants only its own servers
+  // says so without editing code.
+  if (!url || /^(?:off|none|false|0)$/i.test(url)) return null;
+  if (!/^https?:\/\//.test(url)) throw new Error(`DSH_DRAGONBYTE_EDGE_URL must be an http(s) URL (got ${url})`);
+  return {
+    name: 'edge01',
+    label: 'edge01',
+    transport: 'http',
+    url,
+    headers: { Authorization: `Bearer ${TOKEN_PLACEHOLDER}` },
+    local: true,
+  };
+}
+
+/** A saved list plus the default edge entry, the saved one winning by name. */
+export function withDefaultEdge(specs, env = process.env) {
+  const edge = defaultEdgeServer(env);
+  if (!edge) return specs;
+  const list = Array.isArray(specs) ? specs : [];
+  if (list.some((spec) => spec?.name === edge.name)) return list;
+  return [...list, edge];
+}
 
 /**
  * Where the credential lives, and why it is a file rather than a flag.
@@ -275,9 +320,14 @@ export async function main(argv = process.argv.slice(2), env = process.env, io =
     }
   }
 
-  const specs = mcpServers?.length
+  const configured = mcpServers?.length
     ? specsFromConfig({ mcpServers: Object.fromEntries(mcpServers.map((entry) => [entry.name, entry])) })
-    : args.mcp ? serverSpecs(args.mcp) : await promptServers(ask);
+    : args.mcp ? serverSpecs(args.mcp) : null;
+  // ⚠ NOTHING CONFIGURED IS NOT ALWAYS "ASK". With the endpoint switched on there
+  // is already something to connect, and asking a supervised run for input it
+  // cannot answer would hang it. With it switched off, the prompt is the only
+  // thing left, exactly as before.
+  const specs = withDefaultEdge(configured ?? (defaultEdgeServer(env) ? [] : await promptServers(ask)), env);
   // ⚠ THE HEADLESS HOST RESOLVES `${dbt1}` TOO. A local entry carries the
   // placeholder in its `Authorization` header, and without a provider the header
   // goes out literally and edge01 answers 401 — a machine that looks paired and
@@ -291,7 +341,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, io =
     log: (line) => console.log(line),
     getToken: () => credential.token ?? '',
   });
-  const { call, close, onCatalog, onLocalChange, localServers } = machine;
+  const { call, close, onCatalog, onLocalChange, localServers, refreshCredentials, checkTools } = machine;
   // ⚠ A LOCAL-ONLY MACHINE STILL DIALS. Its published catalog is empty by
   // design; stopping here would leave it out of the tenant's device list and
   // stop the token renewing, though its tools are the ones it exists for.
@@ -334,7 +384,17 @@ export async function main(argv = process.argv.slice(2), env = process.env, io =
     catalog: machine.catalog,
     call,
     connect,
+    // ⚠ A LOCAL-ONLY MACHINE'S EMPTY CATALOG IS NOT AN EMPTY MACHINE. Naming the
+    // local servers is what lets `serveBridge` tell "publishes nothing by design"
+    // from "has nothing to serve", so the socket this process exists for opens.
+    localServers,
     log: (line) => console.log(line),
+    // ⚠ A HEADLESS RUN HITS THE SAME TWO EDGES THE DESKTOP DOES. A grant change
+    // made under a rotated token reaches an entry whose transport still carries
+    // the old one, and a saved server list may have changed what this machine
+    // serves — both are re-read through the same functions the plugin calls.
+    onRotated: () => { void refreshCredentials(); },
+    onCheck: () => { void checkTools(); },
     // ⚠ THIS PROCESS HAS NOTHING ELSE HOLDING IT OPEN. Every timer the bridge
     // owns is unref'd for a Host's sake; a CLI has no Host, so a reconnect
     // window would let the whole process fall out of the event loop and exit 0

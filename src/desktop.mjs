@@ -21,7 +21,7 @@
 import { createHash } from 'node:crypto';
 
 import { connectServers, serveBridge } from './host.mjs';
-import { credentialPath, loadCredential, saveCredential, specsFromConfig } from './host-main.mjs';
+import { credentialPath, loadCredential, saveCredential, specsFromConfig, withDefaultEdge } from './host-main.mjs';
 import { editorCodeOf, httpBaseOf, labelOf, pairPageUrl, pairWithBrowser } from './pair.mjs';
 import { fetchGatewayModels, normalizeGatewayUrl, GATEWAY_BASE_URL, syncProvider, removeProvider } from './provider.mjs';
 
@@ -142,6 +142,56 @@ export function serverConfigText(specs) {
   return JSON.stringify({ mcpServers: servers }, null, 2);
 }
 
+/**
+ * One MCP result -> the value a `ToolRuntime` tool body must return.
+ *
+ * ⚠ `register` REQUIRES `{ content, structuredContent? }`, NOT A MODEL STRING.
+ * The runtime validates the returned value against the declared output schema and
+ * then renders it; handing it a bare `{ content }` was the shape a different
+ * runtime accepted, not this one. `isError` is lifted to a thrown error because a
+ * failed call must reach the model as a failure, not as a successful result whose
+ * text happens to say so.
+ */
+export function mcpValue(result) {
+  const content = Array.isArray(result?.content) ? result.content : [{ type: 'text', text: 'the server returned nothing' }];
+  if (result?.isError === true) {
+    const text = content.filter((block) => block?.type === 'text').map((block) => block.text).join('\n');
+    throw new Error(text || 'the MCP server reported an error');
+  }
+  return result?.structuredContent === undefined ? { content } : { content, structuredContent: result.structuredContent };
+}
+
+/**
+ * The model-facing output declaration for a bridged MCP tool.
+ *
+ * ⚠ TEXT-LIKE BLOCKS ONLY, AND THAT LIMIT IS STATED RATHER THAN HIDDEN. A bridged
+ * result can also carry an image or an embedded resource; rendering those as
+ * their raw JSON would hand the model base64 it cannot use, so they are named in
+ * a short placeholder. `structuredContent` is passed through untouched, which is
+ * where a caller that needs the full value reads it.
+ */
+export function mcpOutput(rawName) {
+  const render = (_args, value) => {
+    const lines = (Array.isArray(value?.content) ? value.content : [])
+      .map((block) => {
+        if (block?.type === 'text') return block.text;
+        if (block?.type === 'image') return `[image: ${block.mimeType ?? 'unknown type'}; only text is shown here]`;
+        return `[${String(block?.type ?? 'unknown')} result; only text is shown here]`;
+      })
+      .filter((line) => line !== undefined && line !== '');
+    return [{ type: 'text', text: lines.length ? lines.join('\n') : `(${rawName} returned no text)` }];
+  };
+  return {
+    schema: {
+      type: 'object',
+      properties: { content: { type: 'array', items: {} }, structuredContent: { type: 'object' } },
+      required: ['content'],
+      additionalProperties: false,
+    },
+    render,
+  };
+}
+
 /** One spec -> the line this panel shows and a person edits. */
 function apply(ctx, config = {}) {
   const bridgeUrl = config.bridgeUrl || bridgeUrlOf();
@@ -248,14 +298,21 @@ function apply(ctx, config = {}) {
   function syncLocalTools(catalog) {
     const toolsService = state.tools;
     if (!toolsService || typeof toolsService.register !== 'function') return;
+    const local = catalog.localServers();
+    const serverOnly = local.length > 1;
     const wanted = [];
-    for (const server of catalog.localServers()) {
+    for (const server of local) {
       for (const tool of server.tools) {
-        // ⚠ THE SAME `mcp__dragonbyte_…` CONVENTION THE TENANT SIDE USES. A model
-        // must not need a second rule for "tools that live on the server", and a
-        // prefix is how a public name keeps saying which family it belongs to.
-        const publicName = publicToolName('dragonbyte', `${server.name}__${tool.name}`);
-        wanted.push({ publicName, server: server.name, rawName: tool.name });
+        // ⚠ THE SERVER NAMES ITS TOOLS ONLY WHEN THAT ADDS INFORMATION. One edge01
+        // endpoint publishes several tool sets under one flat namespace; naming
+        // the server would put `edge01` between the family and the verb for every
+        // one of them (`mcp__dragonbyte__edge01__whoami`), which is a machine name
+        // where a capability name belongs. With a single local entry the tools
+        // keep their own names, `mcp__dragonbyte__whoami`. A second local server
+        // is what makes the name load-bearing again, so then — and only then —
+        // it is put back, or the two would collide.
+        const publicName = publicToolName('dragonbyte', serverOnly ? `${server.name}__${tool.name}` : tool.name);
+        wanted.push({ publicName, server: server.name, rawName: tool.name, inputSchema: tool.inputSchema });
       }
     }
     for (const [name, dispose] of state.localTools) {
@@ -266,11 +323,18 @@ function apply(ctx, config = {}) {
     for (const entry of wanted) {
       if (state.localTools.has(entry.publicName)) continue;
       try {
+        // ⚠ THREE THINGS THIS SHAPE MUST GET RIGHT, AND A WRONG ONE IS SILENT.
+        // The runtime reads the argument schema from `parameters` (not
+        // `inputSchema`, which it ignores), refuses a registration with no
+        // `output.render`, and takes the body's return value as the canonical
+        // value it then renders. The old shape was accepted by a different
+        // runtime and produced no tool here at all.
         const dispose = toolsService.register({
           name: entry.publicName,
           description: `DragonByte MCP tool ${entry.server}/${entry.rawName}`,
-          inputSchema: { type: 'object', additionalProperties: true },
-          execute: async (args) => catalog.call(entry.server, entry.rawName, args ?? {}),
+          parameters: entry.inputSchema ?? { type: 'object', additionalProperties: true },
+          output: mcpOutput(entry.rawName),
+          execute: async (args) => mcpValue(await catalog.call(entry.server, entry.rawName, args ?? {})),
         });
         state.localTools.set(entry.publicName, dispose);
       } catch (error) {
@@ -283,7 +347,10 @@ function apply(ctx, config = {}) {
     if (state.connecting) return state.connecting;
     state.connecting = (async () => {
       await stop();
-      if (!state.credential?.token) { state.status = 'idle'; return; }
+      // ⚠ AN UNPAIRED MACHINE STILL CONNECTS ITS OWN SERVERS. The list on this
+      // machine is what the Desktop agent uses; pairing only adds the bridge and
+      // the edge01 token. Refusing to start without one left a person who had
+      // listed servers with no tool at all until they paired.
       // ⚠ ONE FORM, WRITTEN WHERE THE LIST IS EDITED AND READ HERE UNCHANGED.
       // The credential holds the spec objects `connectServers` takes, so
       // re-parsing them as a `{command|url}` config would read a stdio spec as
@@ -307,10 +374,15 @@ function apply(ctx, config = {}) {
           }
         }
       } catch { /* offline: keep the cached list, which is what lets it start */ }
-      const specs = Array.isArray(state.credential.mcpServers) ? state.credential.mcpServers : [];
-      // ⚠ AN EMPTY CATALOG IS NOT PUBLISHED. Binding a tenant to a host that can
-      // do nothing is worse than being offline, so a machine with no servers
-      // stays "configured but not connected" and says so.
+      const saved = Array.isArray(state.credential.mcpServers) ? state.credential.mcpServers : [];
+      // ⚠ THE EDGE ENTRY IS A DEFAULT BESIDE THE SAVED LIST, NEVER IN IT. A
+      // person who deletes every server means it only while this endpoint is not
+      // the thing they are sharing; keeping the two apart is what stops a save
+      // from either resurrecting it or silently dropping it.
+      const specs = withDefaultEdge(saved);
+      // ⚠ AN EMPTY LIST IS NOT PUBLISHED, BUT A DEFAULT EDGE ENTRY IS A LIST. The
+      // endpoint switched on means there is something to connect; only with it
+      // off does "no saved servers" still mean "configured but not connected".
       if (!specs.length) { state.status = 'no-servers'; return; }
       state.status = 'connecting';
       // ⚠ THE TOKEN IS READ HERE, NOT FROZEN INTO A HEADER. A local entry's
@@ -330,6 +402,10 @@ function apply(ctx, config = {}) {
       if (!catalog.catalog.servers.length && !catalog.localServers().length) {
         state.status = 'no-servers'; await catalog.close(); state.catalog = null; return;
       }
+      // ⚠ NO TOKEN, NO BRIDGE — BUT THE TOOLS STAY. Without one there is no
+      // tenant to serve and nothing to renew, so the socket is skipped; the local
+      // registrations above are the whole point and must not be thrown away.
+      if (!state.credential?.token) { state.status = 'connected'; state.error = ''; return; }
       state.session = serveBridge({
         url: bridgeUrl,
         token: state.credential.token,
@@ -338,6 +414,13 @@ function apply(ctx, config = {}) {
         tenantId: state.credential.tenantId || '',
         catalog: catalog.catalog,
         call: catalog.call,
+        // ⚠ THE SAME PREDICATE `start()` USED TO DECIDE IT SHOULD DIAL AT ALL.
+        // `serveBridge` refuses a catalog with nothing in it; naming the local
+        // servers is what distinguishes "publishes nothing by design" from
+        // "has nothing to serve", so a desktop whose tools all live on edge01
+        // keeps its socket instead of erroring on the very start that registered
+        // those tools.
+        localServers: () => catalog.localServers(),
         // ⚠ `connect` IS AN INJECTED DEPENDENCY, NOT A REFERENCE TO GLOBAL
         // WebSocket — `serveBridge` defaults it to `undefined` so a test can
         // drive the protocol without a socket. Omitting it here made `open()`
@@ -346,6 +429,16 @@ function apply(ctx, config = {}) {
         // bridge. `host-main.mjs` has always passed this line.
         connect: (url, { headers }) => new WebSocket(url, { headers }),
         onServers: (servers) => { state.credential.mcpServers = servers; },
+        // ⚠ A ROTATED TOKEN INVALIDATES THE EDGE01 CONNECTION THAT USED THE OLD
+        // ONE. The local entry's `${dbt1}` was resolved when its transport was
+        // built, so without this the machine keeps speaking as the previous
+        // credential — and a grant change made under the new one is invisible.
+        // Rebuilding also re-lists, which is what re-registers the tool set.
+        onRotated: () => { void catalog.refreshCredentials(); },
+        // ⚠ A SAVED LIST MAY HAVE CHANGED WHAT THIS MACHINE SERVES. The bridge
+        // answers `config` on this socket; re-reading the tool list there means a
+        // Settings change needs no restart to become visible.
+        onCheck: () => { void catalog.checkTools(); },
       });
       const session = state.session;
       catalog.onCatalog((next) => session.republish(next));

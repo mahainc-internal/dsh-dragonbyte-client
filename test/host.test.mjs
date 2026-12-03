@@ -7,6 +7,7 @@ import test from 'node:test';
 import { connectServers, serveBridge } from '../src/host.mjs';
 import { validateCatalog } from '../src/wire.mjs';
 import { parseServerLine, promptServers, serverSpecs } from '../src/host-main.mjs';
+import { minimalMcpServer } from './mcp-fixture.mjs';
 
 const CATALOG = validateCatalog({
   servers: [{ name: 'fs', tools: [{ name: 'read_file', description: 'Read', inputSchema: { type: 'object' } }] }],
@@ -182,11 +183,11 @@ test('a config file uses the standard mcpServers shape, and names are checked', 
   assert.throws(() => serverSpecs(file), /needs either/);
 });
 
-test('a server that never connects is skipped, and an empty catalog never reaches the wire', async () => {
+test('a server that never connects is skipped, and a machine with nothing at all never reaches the wire', async () => {
   // A command that does not exist: the transport fails, and the host must still
-  // be able to start and report it rather than crash — but nothing may be
-  // published, because binding a tenant to a host that can do nothing is worse
-  // than being offline.
+  // be able to start and report it rather than crash. What it must not do is
+  // dial with nothing to serve — no published entry and no local one — because
+  // binding a tenant to a host that can do nothing is worse than being offline.
   const { catalog, close } = await connectServers([
     { name: 'missing', transport: 'stdio', command: '/nonexistent/binary', args: [] },
   ], { log: () => {} });
@@ -321,6 +322,118 @@ test('the entrypoint runs through an installed bin symlink', async () => {
   child.stdin.destroy();
   assert.equal(code, 0);
   assert.match(out, /usage: dsh-dragonbyte-host/, 'an installed bin must actually run the entrypoint');
+});
+
+test('a machine whose only tools are local still dials, and publishes an empty catalog', () => {
+  // ⚠ THE EXACT SEQUENCE `start()` RUNS, AND THE BUG THAT MADE IT STOP. A desktop
+  // whose entries all live on edge01 publishes nothing upward, but it must still
+  // hold the socket: that is what puts the machine in the tenant's device list,
+  // renews the token, and answers `config` so Settings reaches it. `serveBridge`
+  // used to refuse this catalog outright, so the machine registered its tools and
+  // then errored on the very start that registered them.
+  const socket = fakeWebSocket();
+  const session = serveBridge({
+    url: 'ws://bridge.test/dragonbyte/ws', token: 'tok',
+    catalog: { servers: [] },
+    localServers: () => [{ name: 'edge01', tools: [{ name: 'whoami' }] }],
+    call: async () => ({ content: [] }),
+    connect: () => socket,
+  });
+  socket.open();
+  assert.deepEqual(socket.sent[0], { v: 1, type: 'catalog', catalog: { servers: [] } });
+  session.close();
+});
+
+test('a machine with neither published nor local servers is still refused', () => {
+  // The other side of the predicate. Emptiness has to be an explicit "nothing to
+  // serve", or every offline start would silently bind a tenant to a machine
+  // that can do nothing.
+  assert.throws(() => serveBridge({
+    url: 'ws://bridge.test/dragonbyte/ws', token: 'tok',
+    catalog: { servers: [] }, localServers: () => [],
+    call: async () => ({ content: [] }), connect: () => fakeWebSocket(),
+  }), /empty catalog/);
+});
+
+test('a refreshed token is reported so the connections that used the old one can be rebuilt', async () => {
+  // ⚠ A ROTATION IS INVISIBLE TO AN OPEN TRANSPORT. The local entry's `${dbt1}`
+  // was resolved when its transport was built, so the client keeps speaking as
+  // the previous credential — and a grant change made under the new one never
+  // appears. The host reports the rotation rather than only storing it.
+  const socket = fakeWebSocket();
+  const rotated = [];
+  const session = serveBridge({
+    url: 'ws://bridge.test/dragonbyte/ws', token: 'old', refreshToken: 'refresh-me', expiresAt: 1,
+    catalog: CATALOG, call: async () => ({ content: [] }),
+    connect: () => socket, onRotated: (value) => rotated.push(value),
+  });
+  socket.open();
+  // `expiresAt` is already past, so the open frame asks for a renewal.
+  assert.ok(socket.sent.some((frame) => frame.type === 'refresh'), 'the socket must have asked to refresh');
+  // ⚠ A REAL `dbt1` IS LONGER THAN 32 CHARACTERS AND THE FRAME IS VALIDATED. A
+  // short stand-in here would be dropped before the branch under test ran.
+  const rotatedToken = `dbt1.${'a'.repeat(120)}.${'b'.repeat(43)}`;
+  socket.emit('message', { data: JSON.stringify({ v: 1, type: 'refreshed', token: rotatedToken, expiresAt: 9999999999 }) });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(rotated, [{ token: rotatedToken, expiresAt: 9999999999 }]);
+  session.close();
+});
+
+test('a saved server list makes the host re-check its tools without waiting out the timer', async () => {
+  // ⚠ THE `servers` FRAME IS THE MOMENT THE LIST MAY HAVE CHANGED. A save made in
+  // Settings reached the bridge while this machine kept the connection (and the
+  // tool set) it started with. Re-checking there is what makes a change visible
+  // without a restart.
+  const socket = fakeWebSocket();
+  let checks = 0;
+  const session = serveBridge({
+    url: 'ws://bridge.test/dragonbyte/ws', token: 'tok',
+    catalog: CATALOG, call: async () => ({ content: [] }),
+    connect: () => socket, onCheck: () => { checks += 1; },
+  });
+  socket.open();
+  socket.emit('message', { data: JSON.stringify({ v: 1, type: 'servers', servers: [] }) });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(checks, 1, 'the saved-list frame must trigger a tool check');
+  session.close();
+});
+
+test('a rotation rebuilds only the entries that carried the device token', async () => {
+  // ⚠ ONLY A TRANSPORT THAT RESOLVED `${dbt1}` NEEDS REBUILDING WHEN IT ROTATES.
+  // A stdio server was given `env` (its credential does not rotate here), and a
+  // plain HTTP server with no placeholder never used the token — restarting
+  // either one would drop a working connection for no reason.
+  const mcp = await minimalMcpServer(['whoami']);
+  try {
+    const catalog = await connectServers([
+      { name: 'edge', transport: 'http', url: mcp.url, local: true, headers: { Authorization: 'Bearer ${dbt1}' } },
+      { name: 'plain', transport: 'http', url: mcp.url, local: true },
+    ], { log: () => {}, getToken: () => 'tok' });
+    try {
+      const before = Object.fromEntries(['edge', 'plain'].map((name) => [name, catalog.clients.get(name)]));
+      await catalog.refreshCredentials();
+      assert.notEqual(catalog.clients.get('edge'), before.edge, 'the placeholder entry must be rebuilt');
+      assert.equal(catalog.clients.get('plain'), before.plain, 'an entry that never used the token must not be');
+    } finally { await catalog.close(); }
+  } finally { await mcp.close(); }
+});
+
+test('checkTools re-lists every entry, so a grant change needs no timer tick', async () => {
+  const mcp = await minimalMcpServer(['whoami']);
+  try {
+    const catalog = await connectServers([
+      { name: 'edge', transport: 'http', url: mcp.url, local: true },
+    ], { log: () => {}, getToken: () => 'tok' });
+    try {
+      const first = catalog.localServers()[0].tools.map((tool) => tool.name);
+      mcp.setTools(['whoami', 'gpu_submit']);
+      // The server answers `listChanged: false`; only an explicit check sees this.
+      await catalog.checkTools();
+      const second = catalog.localServers()[0].tools.map((tool) => tool.name);
+      assert.deepEqual(first, ['whoami']);
+      assert.deepEqual(second, ['whoami', 'gpu_submit'], 'a tool added on the server must appear after a check');
+    } finally { await catalog.close(); }
+  } finally { await mcp.close(); }
 });
 
 test('a catalog as big as a real machine list is accepted, not silenced by a size cap', () => {

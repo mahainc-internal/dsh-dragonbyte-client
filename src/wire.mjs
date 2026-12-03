@@ -110,7 +110,15 @@ export function validateCatalog(catalog) {
     });
     return { name: server.name, label: String(server.label ?? server.name).slice(0, 80), tools: entries };
   });
-  if (tools === 0) throw invalid('catalog carries no tools');
+  // ⚠ A TOOLLESS CATALOG IS VALID, BECAUSE A LOCAL-ONLY MACHINE IS. A desktop
+  // whose tools all live on edge01 publishes nothing upward — publishing one
+  // would be the loop `local` exists to prevent — but it still holds a socket, so
+  // the bridge still records it as an online device and still answers its calls.
+  // Refusing the frame here made the bridge answer with an `error`, and the
+  // socket was closed; the machine then vanished from the tenant's device list
+  // although it was working. What is still refused is a catalog past the size
+  // ceilings, or one whose `servers` is not an array: those are malformed, not
+  // empty.
   if (tools > MAX_CATALOG_TOOLS) throw invalid(`catalog carries more than ${MAX_CATALOG_TOOLS} tools`);
   const value = { servers };
   if (Buffer.byteLength(JSON.stringify(value)) > MAX_CATALOG_BYTES) {

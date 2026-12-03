@@ -61,6 +61,19 @@ function createTransport(spec, getToken = () => '') {
 export const TOKEN_PLACEHOLDER = '${dbt1}';
 
 /**
+ * Whether one spec's headers carry the live device token.
+ *
+ * ⚠ ONLY AN HTTP ENTRY CAN, AND ONLY THROUGH THE PLACEHOLDER. A stdio server
+ * receives `env`, not headers, and a plain HTTP server with no placeholder is
+ * reached with no credential at all — rebuilding either one when the token
+ * rotates would restart a server that never used the old token.
+ */
+function usesDeviceToken(spec) {
+  if (spec?.transport !== 'http') return false;
+  return Object.values(spec.headers ?? {}).some((value) => String(value).includes(TOKEN_PLACEHOLDER));
+}
+
+/**
  * Whether a failed call failed because the *session* is gone rather than because
  * the tool did something.
  *
@@ -115,10 +128,11 @@ export async function connectServers(specs, { log = () => {}, relistMs = RELIST_
   const clients = new Map();
   const tools = new Map();
   const published = [];
-  // ⚠ A LOCAL SERVER IS CONNECTED AND REGISTERED, AND NEVER PUBLISHED. An edge01
-  // endpoint published to the tenant hands it a tool that dials back to itself —
-  // tenant -> bridge -> host -> edge01 — which is a loop, not a capability. The
-  // direction is a property of the entry, so it is decided once here.
+  // ⚠ `local` KEEPS A SERVER OFF THE BRIDGE, NOT OFF THIS MACHINE. The one case
+  // that needs it is the edge01 endpoint: published to a tenant it hands back a
+  // tool that dials the server that served it — a loop, not a capability. Every
+  // other entry is both published to the tenant and registered on this machine's
+  // own agent; the Desktop side registers from the union, not from this set.
   const localServers = new Set(specs.filter((spec) => spec.local).map((spec) => spec.name));
   // The local rows themselves, so `localServers()` can report a tool's schema and
   // not just its name. `published` deliberately does not hold them.
@@ -144,7 +158,9 @@ export async function connectServers(specs, { log = () => {}, relistMs = RELIST_
     }
     const row = published.find((entry) => entry.name === server) ?? localRows.get(server);
     if (row) row.tools = entries;
-    if (localServers.has(server)) for (const listener of localChanged) listener();
+    // ⚠ EVERY SERVER TELLS THE LOCAL REGISTRY, NOT ONLY `local` ONES. The Desktop
+    // registers published servers too now, so a tool that appeared must reach it.
+    for (const listener of localChanged) listener();
     return entries;
   }
 
@@ -209,8 +225,9 @@ export async function connectServers(specs, { log = () => {}, relistMs = RELIST_
         continue;
       }
       clients.set(spec.name, client);
-      // ⚠ THE ROW IS PUSHED ONLY FOR A SERVER THE TENANT MAY SEE. A local entry
-      // still needs its tools in the dispatcher, so it is adopted either way.
+      // ⚠ THE ROW'S HOME DECIDES WHAT THE TENANT SEES, NOT WHAT THIS MACHINE
+      // REGISTERS. `published` rows are also registered locally (the Desktop
+      // reads both lists); a `local` row only skips the bridge.
       const row = spec.local
         ? (localRows.get(spec.name) ?? { name: spec.name, label: spec.label, tools: [] })
         : { name: spec.name, label: spec.label, tools: [] };
@@ -265,6 +282,39 @@ export async function connectServers(specs, { log = () => {}, relistMs = RELIST_
     })().finally(() => rebuilding.delete(server));
     rebuilding.set(server, attempt);
     return attempt;
+  }
+
+  /**
+   * Rebuild every entry whose transport carried a rotated device token.
+   *
+   * ⚠ A TOKEN ROTATED ON THE SOCKET IS INVISIBLE TO A CONNECTION ALREADY OPEN.
+   * The header is resolved when a transport is built, so the client that dialled
+   * edge01 with the old `dbt1` keeps using it until its session breaks. A
+   * `tools/list` from that client is still answered, so a grant added for the
+   * address never appears and one that was removed keeps working — the tool set
+   * silently belongs to the previous token. Rebuilding through `reconnect`
+   * re-derives the header from the token that is live now and re-lists, which is
+   * also what announces the new set to the Desktop's own agent and to `--serve`.
+   */
+  async function refreshCredentials() {
+    for (const [server, spec] of specsByName) {
+      if (!usesDeviceToken(spec) || !clients.has(server)) continue;
+      await reconnect(server).catch((error) => log(`dragonbyte-host: ${server} could not be re-authenticated (${error?.message || error})`));
+    }
+  }
+
+  /**
+   * Read the live tool list of every entry now, without waiting for the 30s tick.
+   *
+   * ⚠ THE EDGE01 ENDPOINT ADVERTISES `listChanged: false` BY DESIGN — it is
+   * stateless — so the notification that would announce a grant change never
+   * arrives. The periodic relist is the only fallback, and a person who was just
+   * granted `gpu` should not have to wait up to half a minute to see it. This is
+   * the same `relist` the timer runs, exposed so the bridge's `servers` frame and
+   * its five-minute keep-alive can pull the truth forward.
+   */
+  async function checkTools() {
+    await Promise.all([...clients.keys()].map((server) => relist(server)));
   }
 
   /**
@@ -333,22 +383,14 @@ export async function connectServers(specs, { log = () => {}, relistMs = RELIST_
      * The servers this machine registered for itself, as
      * `[{ name, label, tools: [{ name, description, inputSchema }] }]`.
      *
-     * This is what the plugin registers on the Desktop's own tool runtime; it is
-     * deliberately separate from `catalog`, which is what the tenant sees. A
-     * local entry appears here and never there.
+     * This is what the plugin registers on the Desktop's own tool runtime.
+     * ⚠ IT NOW HOLDS PUBLISHED SERVERS TOO. A listed server must be callable from
+     * both this machine and the tenant, and `local` no longer means "this machine
+     * only" — it only leaves the entry out of `catalog`.
      */
     localServers() {
-      return [...localServers]
-        .map((name) => {
-          if (!clients.has(name)) return null;
-          const row = localRows.get(name);
-          // ⚠ THE ROW'S ENTRIES, NOT A BARE NAME LIST. This is what another MCP
-          // client lists, and a tool without its `inputSchema` is a tool a model
-          // has to guess at. The row is maintained by `adopt`, so a server that
-          // relisted is reported with its current set.
-          return { name, label: specsByName.get(name)?.label, tools: (row?.tools ?? []).map((tool) => ({ ...tool })) };
-        })
-        .filter(Boolean);
+      const rows = [...published, ...localRows.values()].filter((row) => clients.has(row.name));
+      return rows.map((row) => ({ name: row.name, label: specsByName.get(row.name)?.label ?? row.label, tools: (row.tools ?? []).map((tool) => ({ ...tool })) }));
     },
     /** Told whenever a local server's tool set changes, so the plugin can re-register. */
     onLocalChange(fn) {
@@ -356,6 +398,16 @@ export async function connectServers(specs, { log = () => {}, relistMs = RELIST_
       localChanged.add(fn);
       return () => localChanged.delete(fn);
     },
+    /**
+     * Re-authenticate entries whose transport carried the device token.
+     *
+     * Called on a token rotation and on the bridge's periodic keep-alive, which
+     * renews the token: a grant change is then visible without waiting for an
+     * entry's session to break on its own.
+     */
+    refreshCredentials,
+    /** Relist every connected entry now, so a grant change needs no 30s wait. */
+    checkTools,
     /**
      * One `tools/call` on a published pair. Errors come back as `isError` results.
      *
@@ -456,18 +508,33 @@ export async function connectServers(specs, { log = () => {}, relistMs = RELIST_
  * without touching the socket, so a refresh never drops an in-flight call.
  *
  * `connect` is injected so a test can drive the protocol without a socket.
+ *
+ * `localServers` answers whether this machine registers tools of its own — the
+ * only other reason to hold the socket when nothing is published upward.
+ * `onRotated` is told when the bridge issues a new device token, and `onCheck`
+ * when Settings saves a server list; both let the owner rebuild or relist before
+ * the next fixed refresh would.
  */
 export function serveBridge({ url, token, refreshToken = '', expiresAt = 0, tenantId = '', catalog, call, connect, log = () => {},
-  onServers = () => {}, keepAlive = false }) {
+  onServers = () => {}, onRotated = () => {}, onCheck = () => {}, localServers, keepAlive = false }) {
   // ⚠ A HEADLESS RUN OWNS ITS OWN LIFETIME; A PLUGIN DOES NOT. In a DSH Host
   // the app's event loop is what keeps the bridge running, and an unref'd timer
   // is the polite thing to leave behind. A CLI process has nothing else, so the
   // same unref'd timer is what made it exit 0 — silently — the moment the bridge
   // closed the socket, which reads exactly like a run that finished its work.
   const hold = (timer) => { if (!keepAlive) timer.unref?.(); return timer; };
-  // Publishing a tool-less catalog would bind a tenant to a host that can do
-  // nothing; the caller is expected to have found something to send.
-  if (!catalog?.servers?.length) throw new Error('refusing to bridge an empty catalog');
+  // ⚠ NAMING A LOCAL SERVER IS ALSO A REASON TO SERVE. A desktop whose tools all
+  // live on edge01 publishes nothing upward — that is what stops the loop — but
+  // the socket is still what puts the machine in the tenant's device list, renews
+  // its token and answers `config`. Refusing that catalog would leave the
+  // registered tools without a credential. A machine with neither direction still
+  // has nothing to serve, and is refused.
+  //
+  // ⚠ CALLED, NOT READ AS A FIELD. `localServers` is a function on the catalog
+  // handle, and a function's own `.length` is its arity — `0` here — so reading
+  // it as a list made every local-only machine look empty.
+  const localCount = typeof localServers === 'function' ? localServers().length : (localServers?.length ?? 0);
+  if (!catalog?.servers?.length && !localCount) throw new Error('refusing to bridge an empty catalog');
   let socket = null;
   let currentCatalog = catalog;
   let currentToken = token;
@@ -548,6 +615,14 @@ export function serveBridge({ url, token, refreshToken = '', expiresAt = 0, tena
         try { persist({ token: currentToken, expiresAt: currentExpiry }); }
         catch (error) { log(`dragonbyte-host: could not save the refreshed token (${error?.message || error})`); }
         log('dragonbyte-host: device token refreshed');
+        // ⚠ THE OPEN CONNECTIONS STILL HOLD THE OLD TOKEN IN THEIR HEADERS. A
+        // local entry reaches edge01 with `${dbt1}` resolved when its transport
+        // was built, so a rotation that only updated this variable would leave
+        // that connection speaking as the previous credential — and a grant
+        // change made under the new one would never be seen. Report the rotation
+        // so the owner rebuilds what needs it and re-lists.
+        try { onRotated({ token: currentToken, expiresAt: currentExpiry }); }
+        catch (error) { log(`dragonbyte-host: could not re-authenticate after the refresh (${error?.message || error})`); }
         return;
       }
       if (message.type === 'tenants') {
@@ -574,6 +649,13 @@ export function serveBridge({ url, token, refreshToken = '', expiresAt = 0, tena
         const servers = Array.isArray(message.servers) ? message.servers : [];
         try { onServers(servers); }
         catch (error) { log(`dragonbyte-host: could not apply the saved servers (${error?.message || error})`); }
+        // ⚠ THE MESSAGE IS THE MOMENT THE LIST MAY HAVE CHANGED. A save made in
+        // Settings reached the bridge while this machine kept the connection (and
+        // the tool set) it started with; re-listing now is what makes the change
+        // visible without a restart. The reset path is the same one a grant
+        // change takes, so no second rule is invented here.
+        try { onCheck?.(); }
+        catch (error) { log(`dragonbyte-host: could not re-check the tool list (${error?.message || error})`); }
         return;
       }
       if (message.type === 'error') {

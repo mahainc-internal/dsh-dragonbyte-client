@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { publicToolName } from '../src/desktop.mjs';
+import { mcpOutput, mcpValue, publicToolName } from '../src/desktop.mjs';
 import { connectServers, TOKEN_PLACEHOLDER } from '../src/host.mjs';
 
 test('a long or punctuated identity gets the same name the tenant side produces', () => {
@@ -72,4 +72,41 @@ test('a token placeholder is only resolved against the live token', () => {
   assert.equal(resolved, 'Bearer first');
   const rotated = header.replaceAll(TOKEN_PLACEHOLDER, () => 'second');
   assert.equal(rotated, 'Bearer second');
+});
+
+test('a bridged MCP result becomes the value a ToolRuntime body must return', async () => {
+  // ⚠ THE RUNTIME VALIDATES THIS VALUE, IT DOES NOT ACCEPT A STRING. A body that
+  // returned the MCP result directly, or a bare `{ content }`, was a shape a
+  // different runtime tolerated; here it fails the output schema and the tool
+  // reads as broken.
+  assert.deepEqual(
+    mcpValue({ content: [{ type: 'text', text: 'hi' }] }),
+    { content: [{ type: 'text', text: 'hi' }] },
+  );
+  assert.deepEqual(
+    mcpValue({ content: [{ type: 'text', text: 'hi' }], structuredContent: { ok: true } }),
+    { content: [{ type: 'text', text: 'hi' }], structuredContent: { ok: true } },
+  );
+  // A failed MCP call has to become a rejection, or the model is told a call
+  // succeeded whose text merely says it did not.
+  await assert.rejects(async () => mcpValue({ content: [{ type: 'text', text: 'boom' }], isError: true }), /boom/);
+});
+
+test('the registered definition matches what `tools.register` insists on', () => {
+  // ⚠ THIS IS THE SHAPE THAT WAS SILENTLY REJECTED. `register` reads the argument
+  // schema from `parameters`, refuses a definition with no `output.render`, and
+  // then validates every result against `output.schema`. These three assertions
+  // are the three things that made the old registration produce no tool at all.
+  const output = mcpOutput('whoami');
+  assert.equal(typeof output.render, 'function');
+  assert.equal(output.schema.type, 'object');
+  assert.deepEqual(output.schema.required, ['content']);
+
+  // An image block is named rather than handed to the model as raw JSON.
+  const rendered = output.render({}, { content: [{ type: 'text', text: 'a' }, { type: 'image', mimeType: 'image/png' }] });
+  assert.equal(rendered[0].type, 'text');
+  assert.match(rendered[0].text, /^a\n\[image: image\/png/);
+  // A result with no text still says something, so the block is never empty.
+  assert.equal(output.render({}, { content: [{ type: 'image', mimeType: 'image/png' }] })[0].text.startsWith('[image:'), true);
+  assert.equal(output.render({}, { content: [] })[0].text, '(whoami returned no text)');
 });

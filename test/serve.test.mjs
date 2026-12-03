@@ -55,10 +55,17 @@ test('two servers offering the same tool name stay distinct by their prefix', ()
     servers: [serverRow('a', [tool('run')]), serverRow('b', [tool('run')])],
   }));
   assert.deepEqual(tools.map((entry) => entry.name), ['mcp__a__run', 'mcp__b__run']);
-  assert.throws(() => listTools({
+});
+
+test('the same server in both lists is one server, not a collision', () => {
+  // ⚠ A PUBLISHED SERVER IS ALSO REGISTERED LOCALLY NOW, so it appears in
+  // `catalog` and in `localServers()`. Keying by name makes that one entry; the
+  // duplicate guard must not fire on a server merely listed twice.
+  const tools = listTools({
     catalog: () => ({ servers: [serverRow('a', [tool('run')])] }),
     localServers: () => [{ name: 'a', tools: [tool('run')] }],
-  }), /offered by two servers/);
+  });
+  assert.deepEqual(tools.map((entry) => entry.name), ['mcp__a__run']);
 });
 
 test('initialize, tools/list and a call answer over one POST each', async () => {

@@ -20,6 +20,32 @@ Plugin Manager -> install  dsh-dragonbyte-client
 Settings -> DragonByte -> Pair this machine
 ```
 
+Once paired, the panel's **MCP servers** box is where this machine's own servers
+are edited. The edge01 endpoint is not in that box and does not need to be: every
+start adds it as a `local` entry, beside whatever the box holds —
+
+```json
+"edge01": {
+  "url": "https://edge01.snapai.app/dragonbyte/mcp",
+  "headers": { "Authorization": "Bearer ${dbt1}" },
+  "local": true
+}
+```
+
+It is kept out of the box on purpose: the box is the *saved* list, and a save
+writes exactly what it holds, so a default shown there would either be persisted
+as if a person had typed it or be dropped on the next save. `local` keeps the
+endpoint off the bridge, and `DSH_DRAGONBYTE_EDGE_URL=off` in the Host's
+environment switches it off.
+
+So a desktop that shares nothing of its own still registers what edge01 grants
+the signed-in address, and a desktop that shares its own servers gets both. On
+the Desktop's own agent a local entry keeps its own tool names —
+`mcp__dragonbyte__whoami` — because a single local server needs no prefix to stay
+unambiguous; a second local entry puts the server name back
+(`mcp__dragonbyte__alpha__whoami`). The `--serve` listener names every tool
+`mcp__<server>__<tool>`.
+
 `github:mahainc-internal/dsh-dragonbyte-client` still works as an install
 source, but the published npm package is what a release ships.
 
@@ -129,13 +155,12 @@ avoids.
 Not supported, and refused rather than half-connected: legacy SSE transport,
 OAuth-protected servers, and anything that is not one of the two rows above.
 
-### Tools on edge01: mark the entry `local`
+### Tools on edge01: the endpoint is on by default
 
-An entry with `"local": true` is connected and registered on **this machine's**
-agent, and is **not** published to a tenant. It exists for a server that lives on
-the far side of the bridge — edge01's MCP endpoint, the GPU box — because
-publishing one would hand the tenant a tool that calls back into the server that
-served it: a loop, not a capability.
+Every run adds one entry — `edge01` — pointing at this deployment's MCP endpoint
+and marked `local`, so this machine's own agent gets whatever
+`edge01.snapai.app/dragonbyte/mcp` grants the signed-in address, without that
+endpoint being published to any tenant:
 
 ```json
 {
@@ -149,11 +174,33 @@ served it: a loop, not a capability.
 }
 ```
 
+The entry is a **default beside your saved list, never in it**: your saved
+servers are kept exactly as typed, and an `edge01` entry you saved yourself wins
+over the default by name. It is rebuilt from code on every start, so a rename or
+a URL change needs no edit here.
+
+- `DSH_DRAGONBYTE_EDGE_URL` overrides the address; a bare `off` (or `none`,
+  `false`, `0`) switches the default entry off.
+- `${dbt1}` is a placeholder, not a token. It is replaced with the live device
+  token when the transport is built, so a rotation reaches the next connect and
+  nothing with a seven-day expiry is written anywhere.
+
+**Every listed server is callable from both this machine and the tenant.** An
+entry is connected, registered on this machine's own agent, and published to the
+tenant — so a tool in your list is usable by your Desktop agent and by the tenant
+alike.
+
+`"local": true` suppresses only the publish, not the local registration. It is
+for a server that must not be handed to a tenant: edge01's MCP endpoint (a
+published one hands the tenant a tool that calls back into the server that served
+it — a loop, not a capability), or a server only this machine can reach, such as
+a loopback port a tenant could never dial.
+
 `${dbt1}` is a placeholder, not a token. It is replaced with the live device
 token when the transport is built, so a rotation reaches the next connect and
 nothing with a seven-day expiry is written into a saved `.mcp.json`. The tools
-then appear as `mcp__dragonbyte_edge01__<tool>`, named by the same
-`mcp__dragonbyte_…` rule the tenant side uses.
+then appear as `mcp__dragonbyte__<tool>` on the Desktop's own agent — the server
+name joins the name only when a second local entry makes it necessary.
 
 **The tool set is decided by the signed-in email, not by the entry.** The
 endpoint verifies the token, reads the address out of it, and answers
@@ -200,6 +247,7 @@ dsh-dragonbyte-host --bridge wss://edge01.snapai.app/dragonbyte/ws
 | `--tenant <id>` | required only when this address owns more than one tenant |
 | `--serve` | also answer this machine's MCP clients on a loopback HTTP listener (see below) |
 | `DSH_DRAGONBYTE_TOKEN` | skips the browser and uses a device token you already hold |
+| `DSH_DRAGONBYTE_EDGE_URL` | the default `edge01` entry's address; `off` switches that entry off |
 | `DSH_DRAGONBYTE_CONFIG_DIR` | where `credential.json` lives |
 | `DSH_DRAGONBYTE_SERVE_PORT` | listener port for `--serve` (default `3505`) |
 | `DSH_DRAGONBYTE_SERVE_HOST` | listener host; must be loopback, refused by name otherwise |
@@ -238,8 +286,11 @@ that `Accept` header, and `DELETE`, answer 405. `GET /healthz` reports
 `{ ok, tools }`.
 
 The edge01 endpoint this machine also dials stays `listChanged: false`: it is
-stateless by design, and the client's 30-second relist is what carries a grant
-change to it.
+stateless by design, so the client cannot be told when a grant changed. Three
+things keep the tool set current without a restart: the 30-second re-list, the
+`servers` frame the bridge sends after Settings saves a list, and a token
+rotation — a rotated `dbt1` is re-authenticated immediately, because the old
+connection still carries the previous credential.
 
 ## Revoking a machine
 
@@ -263,7 +314,9 @@ npm test
 
 The tests cover the socket protocol, the credential file, the settings exchange,
 the `/dragonbyte/status` route the panel reads (including the machine name it
-renders), the no-prompt exit path, and how the pairing page URL is built. The pairing
+renders), the local-entry registration the Host's tool runtime accepts, a
+rotation and a withdrawn grant re-registering the tool set, the no-prompt exit
+path, and how the pairing page URL is built. The pairing
 endpoint, the Firebase token check and the device store live in the tenant-side
 [`dsh-dragonbyte`](../dsh-dragonbyte) package, because they run on edge01.
 

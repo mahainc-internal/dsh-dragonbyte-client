@@ -202,6 +202,12 @@ into this device's bridge record — the record holds only what a tenant may
 call — and the default `edge01` entry is rebuilt on every start rather than
 saved, so it never appears in the editor or comes back as a saved server.
 
+**The `edge01` endpoint is injected, and Settings never shows it.** It is added
+to every connect from code, so the box would only offer a line that comes back
+after it is deleted; a save puts it back, which is why removing every line you
+did type still leaves the endpoint working. An `edge01` entry you saved yourself
+has no `local` flag and stays visible as yours.
+
 **Deleting every entry in Settings is the machine's answer, not the bridge's.**
 The credential holds the empty list (with the `local` entries the machine also
 has), the plugin stops sharing and says so, and that empty list is saved to the

@@ -21,7 +21,7 @@
 import { createHash } from 'node:crypto';
 
 import { connectServers, serveBridge } from './host.mjs';
-import { credentialPath, loadCredential, saveCredential, specsFromConfig, withDefaultEdge } from './host-main.mjs';
+import { credentialPath, defaultEdgeServer, loadCredential, saveCredential, specsFromConfig, withDefaultEdge } from './host-main.mjs';
 import { editorCodeOf, httpBaseOf, labelOf, pairPageUrl, pairWithBrowser } from './pair.mjs';
 import { fetchGatewayModels, normalizeGatewayUrl, GATEWAY_BASE_URL, syncProvider, removeProvider } from './provider.mjs';
 
@@ -113,6 +113,30 @@ export function parseServerConfig(text) {
   const config = document?.mcpServers !== undefined ? document : { mcpServers: document };
   try { return specsFromConfig(config); }
   catch (error) { throw badRequest(error.message); }
+}
+
+/**
+ * The saved list as the Settings box shows it: without the edge01 endpoint.
+ *
+ * ⚠ THE ENDPOINT IS INJECTED, NOT SAVED. `start()` appends it from code, so a
+ * line for it in the editor could only be deleted and then reappear, or be
+ * re-saved as if a person had typed it. Only an entry a start could have added
+ * — named `edge01` and marked `local` — is hidden; an `edge01` someone saved
+ * themselves has no `local` flag and stays visible as theirs.
+ */
+export function savedListForPanel(credential, env = process.env) {
+  const list = Array.isArray(credential?.mcpServers) ? credential.mcpServers : [];
+  const edge = defaultEdgeServer(env);
+  if (!edge) return list;
+  return list.filter((spec) => !(spec?.name === edge.name && spec?.local === true));
+}
+
+/** The saved list with the edge01 endpoint the next start will add, if absent. */
+export function withInjectedEdge(list, env = process.env) {
+  const specs = Array.isArray(list) ? list : [];
+  const edge = defaultEdgeServer(env);
+  if (!edge || specs.some((spec) => spec?.name === edge.name)) return specs;
+  return [...specs, edge];
 }
 
 /** The specs this machine holds -> the document the panel shows and a person edits. */
@@ -529,11 +553,14 @@ function apply(ctx, config = {}) {
    * machine stops sharing; `start()` then publishes nothing and says so.
    */
   async function saveServers(text) {
-    const specs = parseServerConfig(text);
     // ⚠ A REFUSED LIST IS THE PANEL'S 400, NOT A 500. `editorCodeOf` takes the
     // constructor so a bridge message stays the status a caller sees; a plain
     // Error here would report "the bridge refused that server list" as an
     // internal failure and lose the one sentence that says what to fix.
+    // ⚠ THE EDGE01 ENDPOINT SURVIVES A SAVE. The box does not show it (it is
+    // injected on every start), so a save that wrote only the box's text would
+    // drop an entry the person never saw and never chose to remove.
+    const specs = withInjectedEdge(parseServerConfig(text));
     // ⚠ THE WHOLE LIST IS MIRRORED, `local` ENTRIES INCLUDED. The record is this
     // machine's settings, and `local` already decides what is published; keeping
     // a local entry out of the mirror would make a restored credential lose it.
@@ -574,10 +601,13 @@ function apply(ctx, config = {}) {
     // with alike hostnames sets `DSH_DRAGONBYTE_LABEL` to tell them apart.
     label: labelOf(),
     // The list as the document a person pastes, because this panel is where it
-    // is edited. ⚠ THE CREDENTIAL'S LIST IS SHOWN WHOLE. An `edge01` entry a start
-    // added stays in the box because the credential holds it, and a save keeps it
-    // — hiding it would make the editor show less than the file it edits.
-    servers: serverConfigText(state.credential?.mcpServers),
+    // is edited. ⚠ THE EDGE01 DEFAULT IS NOT IN IT, AND IT IS NOT A SAVE'S JOB.
+    // `start()` injects that entry from code on every connect (and the editor
+    // re-adds it on a save, see `saveServers`), so showing it in the box would
+    // offer a person a line they cannot meaningfully remove — deleting it would
+    // only bring it back on the next start. What the box shows is what the
+    // machine shares, and the endpoint is this machine's own door, not a share.
+    servers: serverConfigText(savedListForPanel(state.credential)),
     credentialPath: credentialPath(),
     // ⚠ A COUNT, NOT THE MODELS. The panel edits which gateway is asked and
     // reports whether asking produced models, with a failure sentence when it
